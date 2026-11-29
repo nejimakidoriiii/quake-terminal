@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: LGPL-3.0-or-later
  */
 
-import GLib from "gi://GLib";
 import Shell from "gi://Shell";
 import * as Main from "resource:///org/gnome/shell/ui/main.js";
 import { reconcilePanelVisibility } from "./panel-visibility.js";
@@ -21,7 +20,9 @@ import { reconcilePanelVisibility } from "./panel-visibility.js";
  */
 
 export class PanelAutohide {
-  constructor() {
+  /** @param {(() => void) | null} [onReconciled] - Called once panel reconciliation has settled. */
+  constructor(onReconciled = null) {
+    this._onReconciled = onReconciled;
     /** @type {import("gi://Meta").default.Window | null} */
     this._window = null;
     this._enabled = false;
@@ -29,27 +30,41 @@ export class PanelAutohide {
     this._ownership = null;
     /** @type {(() => void)[]} */
     this._disconnect = [];
-    /** @type {number | null} */
-    this._idleId = null;
     this._active = false;
+    this._placementPending = false;
+    this._reconciling = false;
+    this._dirty = false;
+    this.eligible = false;
     /** @type {WeakMap<Panel["tracked"], Panel>} */
     this._panels = new WeakMap();
   }
 
-  /** @param {import("gi://Meta").default.Window} window - The managed terminal. */
-  watch(window) {
+  get reservationReleased() {
+    return this.eligible && !!this._ownership?.reservation;
+  }
+
+  /**
+   * @param {import("gi://Meta").default.Window} window - The managed terminal.
+   * @param {(() => void) | null} [onRedisplay] - Handles window placement before reconciling visibility.
+   */
+  watch(window, onRedisplay = null) {
     this._window = window;
     this._active = true;
-    const schedule = () => this._schedule();
+    const reconcile = () => this._reconcile();
+    const reconcileRedisplay = () => {
+      onRedisplay?.();
+      reconcile();
+    };
     const layout = Main.layoutManager;
     const shell = Shell.Global.get();
     const actor = /** @type {Actor} */ (window.get_compositor_private());
     const connect = (
       /** @type {{connect(signal: string, callback: () => void): number, disconnect(id: number): void}} */ source,
-      /** @type {string[]} */ signals
+      /** @type {string[]} */ signals,
+      callback = reconcile
     ) => {
       for (const signal of signals) {
-        const id = source.connect(signal, schedule);
+        const id = source.connect(signal, callback);
         this._disconnect.push(() => source.disconnect(id));
       }
     };
@@ -61,7 +76,8 @@ export class PanelAutohide {
       "notify::fullscreen",
       "workspace-changed",
     ]);
-    connect(actor, ["notify::mapped"]);
+    connect(window, ["shown"], reconcileRedisplay);
+    connect(actor, ["notify::mapped"], reconcileRedisplay);
     connect(shell.display, [
       "notify::focus-window",
       "window-entered-monitor",
@@ -72,39 +88,49 @@ export class PanelAutohide {
     connect(layout.panelBox, ["notify::visible"]);
     connect(Main.overview, ["showing", "hidden"]);
     connect(Main.sessionMode, ["updated"]);
-    this._schedule();
+    this._reconcile();
   }
 
   /** @param {boolean} enabled - The current common setting. */
   setEnabled(enabled) {
     this._enabled = enabled;
-    if (enabled) this._schedule();
-    else this._reconcile();
+    this._reconcile();
+  }
+
+  /** @param {boolean} pending - Whether initial monitor placement is unresolved. */
+  setPlacementPending(pending) {
+    this._placementPending = pending;
+    this._reconcile();
   }
 
   destroy() {
     this._active = false;
-    if (this._idleId !== null) {
-      GLib.Source.remove(this._idleId);
-      this._idleId = null;
-    }
     for (const disconnect of this._disconnect) disconnect();
     this._disconnect = [];
     this._window = null;
     this._reconcile();
   }
 
-  _schedule() {
-    if (!this._active || !this._enabled || this._idleId !== null) return;
-    this._idleId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
-      this._idleId = null;
-      this._reconcile();
-      return GLib.SOURCE_REMOVE;
-    });
+  _reconcile() {
+    this._dirty = true;
+    if (this._reconciling) return;
+    this._reconciling = true;
+    try {
+      while (this._dirty) {
+        this._dirty = false;
+        this._applyPanelState();
+      }
+    } finally {
+      this._reconciling = false;
+    }
+    this._onReconciled?.();
   }
 
-  _reconcile() {
-    if (!this._ownership && (!this._active || !this._enabled)) return;
+  _applyPanelState() {
+    if (!this._ownership && (!this._active || !this._enabled)) {
+      this.eligible = false;
+      return;
+    }
 
     const layout = /** @type {PanelLayout} */ (
       /** @type {unknown} */ (Main.layoutManager)
@@ -143,7 +169,7 @@ export class PanelAutohide {
         modeEnabled: this._enabled,
         managedWindow: window,
         focusedWindow: shell.display.focus_window,
-        terminalAlive: window !== null,
+        terminalAlive: window !== null && !this._placementPending,
         terminalShown:
           window !== null &&
           window.showing_on_its_workspace() &&
@@ -164,6 +190,7 @@ export class PanelAutohide {
       this._ownership
     );
     this._ownership = result.ownership;
+    this.eligible = result.eligible;
 
     let updateRegions = false;
     for (const change of result.changes) {
