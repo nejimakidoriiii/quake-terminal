@@ -43,7 +43,7 @@ export function reconcilePanelVisibility(state, ownership) {
     ownership = null;
   }
 
-  if (eligible && (panel.visible || panel.reserved)) {
+  if (eligible && (panel.visible || (ownership?.visibility && panel.reserved))) {
     changes.push({
       panel,
       ...(panel.visible ? { visible: false } : {}),
@@ -51,10 +51,10 @@ export function reconcilePanelVisibility(state, ownership) {
     });
     ownership = {
       panel,
-      visibility: panel.visible || ownership?.visibility || false,
+      visibility: true,
       reservation: panel.reserved || ownership?.reservation || false,
     };
   }
 
-  return { changes, ownership };
+  return { changes, ownership, eligible };
 }

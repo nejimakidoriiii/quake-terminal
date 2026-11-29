@@ -13,6 +13,8 @@ const HIDE_TRANSITION = "translation-y";
 
 let pendingMaximizedGeometry = new WeakSet();
 let pendingSavedGeometryRestores = new WeakSet();
+/** @type {WeakMap<Meta.WindowActor, () => void>} */
+const pendingEntranceOpacity = new WeakMap();
 
 const STARTUP_TIMER_IN_SECONDS = 5;
 
@@ -126,14 +128,23 @@ export const QuakeMode = class {
     this._settings = settings;
     this._internalState = QuakeMode.LIFECYCLE.READY;
     this._maximizedPanelMode = maximizedPanelMode;
-    this._panelAutohide = new PanelAutohide();
+    /** @type {{cancel: () => void, update: () => void} | null} */
+    this._focusPlacement = null;
+    this._redisplayedRecall = null;
+    this._updateEntrance = null;
+    this._panelAutohide = new PanelAutohide(() => {
+      const redisplay = this._redisplayedRecall;
+      this._redisplayedRecall = null;
+      if (this._focusPlacement) this._focusPlacement.update();
+      else if (redisplay) this._placeFocusedTerminal(redisplay.window, redisplay.actor);
+      this._updateEntrance?.();
+    });
     this._panelAutohide.setEnabled(this._maximizedPanelMode.enabled);
 
     this._sourceTimeoutLoopId = null;
     this._stageViewFallbackTimeoutId = null;
     this._resizeWait = null;
     this._allowToggleDuringLaunchResize = false;
-    this._disconnectRedisplay = null;
     this._terminalWindowUnmanagedId = null;
     this._terminalWindowFocusId = null;
     this._wmMapSignalId = null;
@@ -141,6 +152,8 @@ export const QuakeMode = class {
     this._actorStageViewChangedId = null;
     this._clearAnimationClip = null;
     this._cancelHideAnimation = null;
+    this._cancelEntrance = null;
+    this._restoreLaunchOpacity = null;
 
     /**
      *@type {Meta.Window}
@@ -210,22 +223,28 @@ export const QuakeMode = class {
 
   _onMaximizedPanelModeChanged() {
     this._allowToggleDuringLaunchResize = false;
+    this._cancelEntrance?.("interrupt");
     const enabled = this._maximizedPanelMode.enabled;
-    this._panelAutohide.setEnabled(enabled);
+    if (!enabled) this._panelAutohide.setEnabled(false);
 
     const window = this._terminalWindow;
-    if (!window) return;
+    if (!window) {
+      this._panelAutohide.setEnabled(enabled);
+      return;
+    }
     const actor = /** @type {Meta.WindowActor | null} */ (
       window.get_compositor_private()
     );
     if (window.is_hidden() || !actor?.mapped) {
       this._pendingDisplayGeometry.add(window);
+      this._panelAutohide.setEnabled(enabled);
       return;
     }
 
     this._pendingDisplayGeometry.delete(window);
     if (enabled) {
       this._maximizeTerminal(window, window.get_monitor(), false);
+      this._panelAutohide.setEnabled(true);
     } else {
       this._fitTerminalToMainMonitor(true, window.get_monitor());
     }
@@ -279,30 +298,137 @@ export const QuakeMode = class {
       }
 
       const wait = this._resizeWait;
-      if (wait?.window === window && wait.purpose === "recall")
-        this._cancelWaitForResize();
+      const completedRecall = wait?.window === window && wait.purpose === "recall";
+      if (completedRecall) this._cancelWaitForResize();
 
-      if (!this._pendingDisplayGeometry.delete(window)) return;
-      const monitor = window.get_monitor();
-      if (this._maximizedPanelMode.enabled)
-        this._maximizeTerminal(window, monitor, false);
-      else this._fitTerminalToMainMonitor(true, monitor);
+      if (this._pendingDisplayGeometry.delete(window)) {
+        const monitor = window.get_monitor();
+        if (this._maximizedPanelMode.enabled)
+          this._maximizeTerminal(window, monitor, false);
+        else this._fitTerminalToMainMonitor(true, monitor);
+      }
+      if (completedRecall && window.has_focus()) this._redisplayedRecall = { window, actor };
     };
-    const shownId = window.connect("shown", onRedisplay);
-    const mappedId = actor.connect("notify::mapped", onRedisplay);
-    this._disconnectRedisplay = () => {
-      window.disconnect(shownId);
-      actor.disconnect(mappedId);
-    };
-    this._panelAutohide.watch(window);
+    this._panelAutohide.watch(window, onRedisplay);
     this._terminalWindowFocusId = Shell.Global.get().display.connect(
       "notify::focus-window",
       (source) => {
+        this._placeFocusedTerminal(window, actor);
         this._handleHideOnFocusLoss(source).catch((e) =>
           _log(`*** QuakeTerminal@focus-window - ${e} ***`)
         );
       }
     );
+  }
+
+  /**
+   * @param {Meta.Window} window - The watched terminal.
+   * @param {Meta.WindowActor} actor - The watched terminal's actor.
+   */
+  _placeFocusedTerminal(window, actor) {
+    if (
+      window !== this._terminalWindow ||
+      !window.has_focus() ||
+      this._focusPlacement ||
+      this._resizeWait ||
+      this._cancelEntrance ||
+      this._restoreLaunchOpacity ||
+      this._clearAnimationClip ||
+      !this._panelAutohide.reservationReleased ||
+      window.get_compositor_private() !== actor
+    ) return;
+
+    const monitor = window.get_monitor();
+    if (window.get_client_type() !== Meta.WindowClientType.WAYLAND) {
+      const area = window.get_work_area_for_monitor(monitor);
+      const frame = window.get_frame_rect();
+      if (frame.y !== area.y || frame.height !== area.height)
+        window.move_resize_frame(false, area.x, area.y, area.width, area.height);
+      return;
+    }
+
+    const hasPlacementTransition = () =>
+      actor.transform_set || actor.get_transition("scale-y") || actor.get_transition("translation-y");
+    if (hasPlacementTransition() || actor.scale_y !== 1 || actor.translation_y !== 0) return;
+
+    if (!actor.has_allocation()) actor.get_allocation_box();
+
+    let scale = actor.scale_y;
+    let translation = actor.translation_y;
+    const setPlacement = (/** @type {number} */ nextScale, /** @type {number} */ nextTranslation) => {
+      actor.save_easing_state();
+      try {
+        actor.set_easing_duration(0);
+        actor.scale_y = nextScale;
+        actor.translation_y = nextTranslation;
+        scale = actor.scale_y;
+        translation = actor.translation_y;
+      } finally {
+        actor.restore_easing_state();
+      }
+    };
+    const cancel = (actorDestroyed = false) => {
+      if (this._focusPlacement?.cancel !== cancel) return;
+      this._focusPlacement = null;
+      window.disconnect(sizeId);
+      window.disconnect(positionId);
+      window.disconnect(unmanagingId);
+      display.disconnect(workareasId);
+      actor.disconnect(allocationId);
+      actor.disconnect(destroyId);
+      if (actorDestroyed) return;
+      actor.save_easing_state();
+      try {
+        actor.set_easing_duration(0);
+        if (actor.scale_y === scale && !actor.get_transition("scale-y")) actor.scale_y = 1;
+        if (actor.translation_y === translation && !actor.get_transition("translation-y"))
+          actor.translation_y = 0;
+      } finally {
+        actor.restore_easing_state();
+      }
+    };
+    const update = () => {
+      if (this._focusPlacement?.cancel !== cancel) return;
+      if (window !== this._terminalWindow || window.get_compositor_private() !== actor ||
+          window.get_monitor() !== monitor || !this._panelAutohide.reservationReleased ||
+          hasPlacementTransition() || actor.scale_y !== scale || actor.translation_y !== translation) {
+        cancel();
+        return;
+      }
+      if (!actor.has_allocation()) return;
+
+      const target = window.get_work_area_for_monitor(monitor);
+      const frame = window.get_frame_rect();
+      const buffer = window.get_buffer_rect();
+      const { y1, y2 } = actor.get_allocation_box();
+      if (frame.y === target.y && frame.height === target.height &&
+          y1 === buffer.y && y2 === buffer.y + buffer.height) {
+        cancel();
+        return;
+      }
+
+      const height = y2 - y1;
+      const frameHeight = height - (buffer.height - frame.height);
+      if (frameHeight <= 0 || target.height <= 0) {
+        cancel();
+        return;
+      }
+
+      const nextScale = target.height / frameHeight;
+      const [, pivotY] = actor.get_pivot_point();
+      const pivot = pivotY * height;
+      const top = frame.y - buffer.y;
+      setPlacement(nextScale, target.y - y1 - pivot - (top - pivot) * nextScale);
+    };
+    const display = Shell.Global.get().display;
+    const workareasId = display.connect("workareas-changed", update);
+    const sizeId = window.connect("size-changed", update);
+    const positionId = window.connect("position-changed", update);
+    const unmanagingId = window.connect("unmanaging", () => cancel());
+    const allocationId = actor.connect("notify::allocation", update);
+    const destroyId = actor.connect("destroy", () => cancel(true));
+    this._focusPlacement = { cancel, update };
+    update();
   }
 
   get actor() {
@@ -401,10 +527,12 @@ export const QuakeMode = class {
 
   destroy() {
     _log(`*** QuakeTerminal@destroy - Starting destroy action ***`);
-    this._disconnectRedisplay?.();
-    this._disconnectRedisplay = null;
     this._allowToggleDuringLaunchResize = false;
     this._cancelWaitForResize();
+    this._focusPlacement?.cancel();
+    this._cancelEntrance?.("interrupt");
+    this._restoreLaunchOpacity?.();
+    this._restoreLaunchOpacity = null;
     this._cancelHideAnimation?.();
     const actor = this._terminalWindow?.get_compositor_private();
     this._panelAutohide.destroy();
@@ -469,7 +597,8 @@ export const QuakeMode = class {
     if (wait && (wait.purpose !== "launch" || !this._allowToggleDuringLaunchResize))
       return;
 
-    if (!this.terminalWindow) {
+    const window = this.terminalWindow;
+    if (!window) {
       try {
         await this._launchTerminalWindow();
         this._adjustTerminalWindowPosition();
@@ -480,16 +609,24 @@ export const QuakeMode = class {
       return;
     }
 
+    const cancelEntrance = this._cancelEntrance;
+    const hidden = window.is_hidden();
+    const focused = window.has_focus();
+    const hide = focused || (!hidden && this._settings.get_boolean("hide-on-toggle-without-focus"));
+    if (cancelEntrance && !hide) return;
+
     this._internalState = QuakeMode.LIFECYCLE.RUNNING;
     if (!this._isTaskbarConfigured) {
       this._configureSkipTaskbarProperty();
     }
 
-    if (this.terminalWindow.has_focus()) {
-      return this._hideTerminalWithAnimationBottomUp();
+    if (hide) {
+      const skipAnimation = !!cancelEntrance && !focused && !this.actor?.mapped;
+      cancelEntrance?.();
+      return this._hideTerminalWithAnimationBottomUp(skipAnimation);
     }
 
-    if (this.terminalWindow.is_hidden()) {
+    if (hidden) {
       if (this._maximizedPanelMode.enabled) {
         this._showTerminalAfterResize("recall");
         return;
@@ -498,12 +635,8 @@ export const QuakeMode = class {
       return this._showTerminalWithAnimationTopDown();
     }
 
-    if (this._settings.get_boolean("hide-on-toggle-without-focus")) {
-      return this._hideTerminalWithAnimationBottomUp();
-    }
-
     this._applyTerminalDisplayGeometry();
-    Main.activateWindow(this.terminalWindow);
+    Main.activateWindow(window);
   }
 
   /**
@@ -556,6 +689,16 @@ export const QuakeMode = class {
           const actor = ourWindow.get_compositor_private();
           actor.set_name("quake-terminal");
           this._internalState = QuakeMode.LIFECYCLE.CREATED_ACTOR;
+          this._panelAutohide.setPlacementPending(true);
+          if (this._maximizedPanelMode.enabled) {
+            const opacity = actor.opacity;
+            if (!actor.is_mapped()) Main.wm.skipNextEffect(actor);
+            actor.opacity = 0;
+            this._restoreLaunchOpacity = () => {
+              if (ourWindow.get_compositor_private() === actor && actor.opacity === 0)
+                actor.opacity = opacity;
+            };
+          }
           this._watchTerminalWindow(ourWindow);
 
           // Keeps the Terminal out of Overview mode and Alt-Tab window switching
@@ -648,8 +791,8 @@ export const QuakeMode = class {
       _log(
         `*** QuakeTerminal@_adjustTerminalWindowPosition - actor already mapped, missed map signal, advancing immediately ***`
       );
-      this.actor.opacity = 0;
       Shell.Global.get().window_manager.emit("kill-window-effects", this.actor);
+      this.actor.opacity = 0;
       advanceToRunning();
       return;
     }
@@ -664,10 +807,10 @@ export const QuakeMode = class {
         );
         return;
       }
-      this.actor.opacity = 0;
       Shell.Global.get().window_manager.disconnect(this._wmMapSignalId);
       this._wmMapSignalId = null;
       wm.emit("kill-window-effects", this.actor);
+      this.actor.opacity = 0;
       this._actorStageViewChangedId = this.actor.connect(
         "stage-views-changed",
         () => {
@@ -696,14 +839,6 @@ export const QuakeMode = class {
         return GLib.SOURCE_REMOVE;
       }
     );
-  }
-
-  _shouldAvoidAnimation() {
-    if (!this.actor) {
-      return true;
-    }
-
-    return false;
   }
 
   /**
@@ -751,39 +886,45 @@ export const QuakeMode = class {
     return clearClip;
   }
 
-  _showTerminalWithAnimationTopDown() {
-    if (this._shouldAvoidAnimation()) {
-      return;
-    }
-
-    const parent = this.actor.get_parent();
-
+  _showTerminalWithAnimationTopDown(activate = true, finishLaunch = false) {
+    const actor = this.actor;
+    if (!actor) return;
+    const parent = actor.get_parent();
     if (!parent) {
       return;
     }
 
-    parent.set_child_above_sibling(this.actor, null);
-    this.actor.translation_y = this.actor.height * -1;
-    const clearClip = this._clipAnimationAboveTerminal(this.actor);
+    parent.set_child_above_sibling(actor, null);
+    actor.translation_y = actor.height * -1;
+    const clearClip = this._clipAnimationAboveTerminal(actor);
+    pendingEntranceOpacity.get(actor)?.();
+    const restoreLaunchOpacity = finishLaunch ? this._restoreLaunchOpacity : null;
 
-    Main.wm.skipNextEffect(this.actor);
-    Main.activateWindow(this.actor.meta_window);
+    if (activate) {
+      Main.wm.skipNextEffect(actor);
+      Main.activateWindow(actor.meta_window);
+    }
 
-    this.actor.ease({
+    actor.ease({
       mode: Clutter.AnimationMode.EASE_IN_QUAD,
       translation_y: 0,
       opacity: 255,
       duration: this._settings.get_int("animation-time"),
-      onStopped: () => clearClip(),
+      onStopped: () => {
+        clearClip();
+        if (restoreLaunchOpacity && this._restoreLaunchOpacity === restoreLaunchOpacity)
+          this._restoreLaunchOpacity = null;
+      },
       onComplete: () => {
         this._isTransitioning = false;
       },
     });
   }
 
-  _hideTerminalWithAnimationBottomUp() {
+  _hideTerminalWithAnimationBottomUp(skipAnimation = false) {
     const actor = this.actor;
     if (!actor) return;
+    this._focusPlacement?.cancel();
 
     const window = actor.meta_window;
     const clearClip = this._clipAnimationAboveTerminal(actor);
@@ -811,7 +952,7 @@ export const QuakeMode = class {
     actor.ease({
       mode: Clutter.AnimationMode.EASE_OUT_QUAD,
       translation_y: actor.height * -1,
-      duration: this._settings.get_int("animation-time"),
+      duration: skipAnimation ? 0 : this._settings.get_int("animation-time"),
       onStopped: (/** @type {boolean} */ finished) => {
         const ownsClip = this._clearAnimationClip === clearClip;
         clearClip();
@@ -839,10 +980,15 @@ export const QuakeMode = class {
     const enabled = this._maximizedPanelMode.enabled;
     const display = () => {
       if (purpose === "launch") this._allowToggleDuringLaunchResize = false;
-      this._showTerminalWithAnimationTopDown();
+      if (enabled) this._prepareEntrance(purpose);
+      else {
+        if (purpose === "launch") this._panelAutohide.setPlacementPending(false);
+        this._showTerminalWithAnimationTopDown(true, purpose === "launch");
+      }
     };
 
-    if (!this._applyTerminalDisplayGeometry()) {
+    const resized = this._applyTerminalDisplayGeometry();
+    if (!resized) {
       display();
       return;
     }
@@ -871,6 +1017,189 @@ export const QuakeMode = class {
       }
     );
     this._resizeWait = wait;
+  }
+
+  /**
+   * @param {Meta.Window} window - The window whose entrance was interrupted.
+   * @param {Meta.WindowActor} actor - The actor that must remain transparent while mapped.
+   * @param {() => void} restoreOpacity - Restores the opacity saved by the entrance.
+   */
+  _restoreOpacityAfterUnmap(window, actor, restoreOpacity) {
+    if (!actor.mapped) {
+      restoreOpacity();
+      return;
+    }
+    const disconnect = () => {
+      if (pendingEntranceOpacity.get(actor) !== restore) return false;
+      pendingEntranceOpacity.delete(actor);
+      actor.disconnect(mappedId);
+      actor.disconnect(opacityId);
+      actor.disconnect(destroyId);
+      window.disconnect(shownId);
+      window.disconnect(unmanagingId);
+      return true;
+    };
+    const restore = () => {
+      if (disconnect()) restoreOpacity();
+    };
+    const mappedId = actor.connect("notify::mapped", () => {
+      if (!actor.mapped) restore();
+    });
+    const keepTransparent = () => {
+      if (!actor.mapped || actor.opacity === 0) return;
+      actor.save_easing_state();
+      try {
+        actor.set_easing_duration(0);
+        actor.opacity = 0;
+      } finally {
+        actor.restore_easing_state();
+      }
+    };
+    const opacityId = actor.connect("notify::opacity", keepTransparent);
+    const destroyId = actor.connect("destroy", disconnect);
+    const shownId = window.connect("shown", () => {
+      if (!window.minimized && window.showing_on_its_workspace()) restore();
+    });
+    const unmanagingId = window.connect("unmanaging", disconnect);
+    pendingEntranceOpacity.set(actor, restore);
+    keepTransparent();
+  }
+
+  /** @param {"launch" | "recall"} purpose - The operation preparing its first frame. */
+  _prepareEntrance(purpose) {
+    const window = this._terminalWindow;
+    const actor = this.actor;
+    const restoreLaunchOpacity = this._restoreLaunchOpacity;
+    this._restoreLaunchOpacity = null;
+    const recall = purpose === "recall";
+    if (!actor || !actor.get_parent()) {
+      if (!recall) this._panelAutohide.setPlacementPending(false);
+      restoreLaunchOpacity?.();
+      return;
+    }
+    pendingEntranceOpacity.get(actor)?.();
+    const opacity = actor.opacity;
+    const restoreOpacity = restoreLaunchOpacity ?? (() => {
+      if (window.get_compositor_private() === actor && actor.opacity === 0)
+        actor.opacity = opacity;
+    });
+    const shell = Shell.Global.get();
+    /** @type {[Meta.Window | Meta.WindowActor | Meta.Display, string][]} */
+    const signals = [
+      [window, "shown"],
+      [window, "position-changed"],
+      [window, "size-changed"],
+      [actor, "notify::mapped"],
+      [actor, "notify::allocation"],
+      [shell.display, "notify::focus-window"],
+    ];
+    if (recall) signals.push([shell.display, "workareas-changed"]);
+    let timeoutId = 0;
+    /** @type {[Meta.Window | Meta.WindowActor | Meta.Display, number][]} */
+    const ids = [];
+    let activating = true;
+    let focused = false;
+    let waitingForPlacement = false;
+    /** @type {number | null} */
+    let requestedTop = null;
+    const cancel = (
+      /** @type {"cleanup" | "interrupt" | "abort" | "close"} */ reason = "cleanup"
+    ) => {
+      if (this._cancelEntrance !== cancel) return;
+      this._cancelEntrance = null;
+      this._updateEntrance = null;
+      for (const [source, id] of ids) source.disconnect(id);
+      if (timeoutId) GLib.Source.remove(timeoutId);
+      const interruptedLaunch = !recall && waitingForPlacement && reason === "interrupt";
+      const interruptedRecall = recall && (
+        reason === "interrupt" || (reason === "abort" && waitingForPlacement)
+      );
+      try {
+        if (
+          (reason === "abort" || interruptedLaunch || interruptedRecall) &&
+          window === this._terminalWindow &&
+          window.get_compositor_private() === actor &&
+          !window.minimized
+        ) {
+          if (interruptedLaunch && actor.mapped) Main.wm.skipNextEffect(actor);
+          window.minimize();
+        }
+      } finally {
+        if ((interruptedLaunch || interruptedRecall) && window.get_compositor_private() === actor)
+          this._restoreOpacityAfterUnmap(window, actor, restoreOpacity);
+        else if (reason !== "close" || !waitingForPlacement)
+          restoreOpacity();
+      }
+    };
+    const show = () => {
+      if (this._cancelEntrance !== cancel ||
+          window.get_compositor_private() !== actor) return;
+      const eligible = this._panelAutohide.eligible;
+      if (waitingForPlacement && !eligible) {
+        cancel("interrupt");
+        return;
+      }
+      if (!recall && eligible) waitingForPlacement = true;
+      if (activating) return;
+      if (focused && !window.has_focus()) {
+        cancel("interrupt");
+        return;
+      }
+      focused = window.has_focus();
+      if (!window.showing_on_its_workspace() || !actor.mapped || !window.has_focus())
+        return;
+      if (timeoutId) {
+        GLib.Source.remove(timeoutId);
+        timeoutId = 0;
+      }
+      if (eligible) {
+        const area = window.get_work_area_for_monitor(window.get_monitor());
+        if (recall) {
+          waitingForPlacement = true;
+          if (
+            this._panelAutohide.reservationReleased &&
+            window.get_frame_rect().y !== area.y &&
+            requestedTop !== area.y
+          ) {
+            requestedTop = area.y;
+            try {
+              window.move_resize_frame(false, area.x, area.y, area.width, area.height);
+            } catch (error) {
+              cancel("abort");
+              throw error;
+            }
+            if (this._cancelEntrance !== cancel) return;
+          }
+          if (!actor.has_allocation()) return;
+        }
+        if (window.get_frame_rect().y !== area.y || actor.y !== window.get_buffer_rect().y)
+          return;
+      }
+      cancel();
+      this._showTerminalWithAnimationTopDown(false);
+    };
+    for (const [source, signal] of signals)
+      ids.push([source, source.connect(signal, show)]);
+    ids.push([window, window.connect("unmanaging", () => cancel("close"))]);
+    this._cancelEntrance = cancel;
+    this._updateEntrance = show;
+    timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, RESIZE_TIMEOUT_IN_MS, () => {
+      timeoutId = 0;
+      cancel("abort");
+      return GLib.SOURCE_REMOVE;
+    });
+    actor.opacity = 0;
+    try {
+      if (!recall) this._panelAutohide.setPlacementPending(false);
+      if (this._cancelEntrance !== cancel) return;
+      Main.wm.skipNextEffect(actor);
+      Main.activateWindow(window);
+    } catch (error) {
+      cancel("abort");
+      throw error;
+    }
+    activating = false;
+    show();
   }
 
   /**
@@ -1043,6 +1372,7 @@ export const QuakeMode = class {
        */
       actor.ease = function () {
         actor.ease = originalActorAnimate;
+        self._focusPlacement?.cancel();
         const clearClip = self._clipAnimationAboveTerminal(actor);
 
         originalActorAnimate.call(actor, {

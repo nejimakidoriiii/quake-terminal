@@ -158,20 +158,28 @@ test("restores the panel when the mode, terminal or desktop becomes ineligible",
     }
 });
 
-test("restores visibility and reservation independently", () => {
-    for (const { visible, reserved } of [
-        { visible: false, reserved: true },
-        { visible: false, reserved: false },
-        { visible: true, reserved: false },
-    ]) {
-        const panel = createPanel(0, visible, reserved);
+test("leaves the reservation of an already hidden panel unchanged", () => {
+    for (const reserved of [true, false]) {
+        const panel = createPanel(0, false, reserved);
+        const { terminal, update } = createFixture(panel);
+        assert.deepEqual(update(), []);
+        assertPanel(panel, false, reserved);
+        assert.deepEqual(update({ focusedWindow: null }), []);
+        assertPanel(panel, false, reserved);
+        assert.deepEqual(update({ focusedWindow: terminal }), []);
+        assertPanel(panel, false, reserved);
+    }
+});
+
+test("restores only the changes it made to a visible panel", () => {
+    for (const reserved of [true, false]) {
+        const panel = createPanel(0, true, reserved);
         const { update } = createFixture(panel);
         update();
         assertPanel(panel, false, false);
 
         const effects = update({ focusedWindow: null });
-        assertPanel(panel, visible, reserved);
-        if (!visible) assert.ok(effects.every(effect => !("visible" in effect)));
+        assertPanel(panel, true, reserved);
         if (!reserved) assert.ok(effects.every(effect => !("reserved" in effect)));
     }
 });
@@ -180,7 +188,7 @@ test("preserves a visibility change it did not make", () => {
     const panel = createPanel(0, false, true);
     const { update } = createFixture(panel);
     update();
-    assertPanel(panel, false, false);
+    assertPanel(panel, false, true);
 
     panel.visible = true;
     update({ focusedWindow: null });
@@ -215,18 +223,18 @@ test("uses current logical monitors without losing the same panel's original sta
 });
 
 test("restores the replaced panel and uses the replacement's own original state", () => {
-    const panel = createPanel(0, false, true);
+    const panel = createPanel(0);
     const replacement = createPanel(0, true, false);
     const { update } = createFixture(panel);
     update();
     assertPanel(panel, false, false);
 
     update({ panel: replacement });
-    assertPanel(panel, false, true);
+    assertPanel(panel, true, true);
     assertPanel(replacement, false, false);
 
     update({ focusedWindow: null });
-    assertPanel(panel, false, true);
+    assertPanel(panel, true, true);
     assertPanel(replacement, true, false);
 });
 

@@ -41,7 +41,7 @@ const imports = {
         ActionMode: { NORMAL: 1, OVERVIEW: 2, POPUP: 4 },
     }`,
     "gi://Meta": `export default { WindowType: { NORMAL: 0 }, MaximizeFlags: { BOTH: 3 },
-        WindowClientType: { WAYLAND: 1 }, KeyBindingFlags: { IGNORE_AUTOREPEAT: 1 },
+        WindowClientType: { X11: 0, WAYLAND: 1 }, KeyBindingFlags: { IGNORE_AUTOREPEAT: 1 },
         is_wayland_compositor: () => true }`,
     [shellMain]: `${hostProxy}
         export const wm = proxy("wm"), layoutManager = proxy("layoutManager"),
@@ -110,7 +110,7 @@ function fixture(version, frames = monitorFrames) {
         window_manager: new Signals(),
         window_group: { visible: true },
     };
-    const foreign = { affectsStruts: true, actor: {} };
+    const foreign = { affectsStruts: true, actor: {}, top: 0 };
     const panel = Object.assign(new Signals(), { visible: true });
     const tracked = { affectsStruts: true, trackFullscreen: true, actor: panel };
     const primaryMonitor = { index: 0, inFullscreen: false };
@@ -121,7 +121,7 @@ function fixture(version, frames = monitorFrames) {
         _trackedActors: [foreign, tracked],
         findMonitorForActor: () => primaryMonitor,
         _updateRegions() {
-            workAreaTop = tracked.affectsStruts ? 24 : 0;
+            workAreaTop = Math.max(tracked.affectsStruts ? 24 : 0, foreign.affectsStruts ? foreign.top : 0);
         },
     });
     const pending = new Map();
@@ -196,6 +196,7 @@ function fixture(version, frames = monitorFrames) {
         activateWindow(window) {
             window.activations++;
             revealWindow(window);
+            if (!tracked.affectsStruts) preparePanelFrame(window);
         },
         glib: {
             PRIORITY_DEFAULT: 0,
@@ -260,7 +261,11 @@ function fixture(version, frames = monitorFrames) {
     const createWindow = name => {
         let compositorActor;
         let translationY = 0;
-        let transition = null;
+        let opacity = 255;
+        const transitions = new Map();
+        let elapsed = 0;
+        let animationStart = 0;
+        let animationDuration = 0;
         let clip = null;
         let fullscreenRestore;
         let above = false;
@@ -271,6 +276,7 @@ function fixture(version, frames = monitorFrames) {
             is_alive: version !== 45,
             hidden: false,
             minimized: false,
+            deferMinimizeUnmap: false,
             maximized_horizontally: false,
             maximized_vertically: false,
             geometry: { x: 320, y: 24, width: 960, height: 438 },
@@ -291,6 +297,7 @@ function fixture(version, frames = monitorFrames) {
             showing_on_its_workspace() { return !this.hidden; },
             located_on_workspace: candidate => candidate === workspace,
             get_frame_rect() { return this.geometry; },
+            get_buffer_rect() { return this.geometry; },
             get_work_area_for_monitor(index) {
                 const frame = frames[index];
                 const top = index === primaryMonitor.index ? workAreaTop : 0;
@@ -349,7 +356,7 @@ function fixture(version, frames = monitorFrames) {
                 if (this.hidden) return;
                 this.minimized = true;
                 this.hidden = true;
-                actor.mapped = false;
+                if (!this.deferMinimizeUnmap) actor.mapped = false;
                 this.emit("notify::minimized");
                 if (this.has_focus()) focus(null);
             },
@@ -359,6 +366,7 @@ function fixture(version, frames = monitorFrames) {
                 this.emit("notify::minimized");
             },
             close(animate) {
+                this.emit("unmanaging");
                 if (animate) wm["_destroyWindow@"](actor);
                 compositorActor = null;
                 if (!closingActors.has(actor)) actor.destroy();
@@ -377,6 +385,7 @@ function fixture(version, frames = monitorFrames) {
             height: 438,
             width: 960,
             y: 24,
+            scale_y: 1,
             showAnimations: 0,
             hideAnimations: 0,
             skipEffectCalls: 0,
@@ -388,6 +397,12 @@ function fixture(version, frames = monitorFrames) {
             set_name(value) { this.name = value; },
             is_mapped() { return this.mapped; },
             get_parent: () => ({ set_child_above_sibling() {} }),
+            has_allocation: () => true,
+            get_allocation_box() { return { y1: this.y, y2: this.y + this.height }; },
+            get_pivot_point: () => [0, 0],
+            save_easing_state() {},
+            set_easing_duration(duration) { assert.equal(duration, 0); },
+            restore_easing_state() {},
             get_clip: () => clip,
             set_clip(...bounds) {
                 assert.equal(this.destroyed, false);
@@ -401,13 +416,13 @@ function fixture(version, frames = monitorFrames) {
             },
             get_transition(name) {
                 assert.equal(this.destroyed, false);
-                return name === "translation-y" ? transition : null;
+                return transitions.get(name) ?? null;
             },
             remove_transition(name) {
                 const stopped = this.get_transition(name);
                 if (!stopped) return;
-                transition = null;
-                stopped.finish(false);
+                transitions.delete(name);
+                stopped.finish?.(false);
             },
             ease(options) {
                 this.lastDuration = options.duration;
@@ -418,29 +433,54 @@ function fixture(version, frames = monitorFrames) {
                     options.onStopped?.(finished);
                     if (finished) options.onComplete?.();
                 };
-                if (target !== undefined) this.remove_transition("translation-y");
-                if (target !== undefined && this.deferAnimations && options.duration > 0 && this.mapped) {
-                    transition = { start: translationY, target, finish };
+                const properties = [
+                    ["translation-y", "translation_y", target],
+                    ["opacity", "opacity", options.opacity],
+                ].filter(([, , end]) => end !== undefined);
+                for (const [name] of properties) this.remove_transition(name);
+                if (properties.length && this.deferAnimations && options.duration > 0 && this.mapped) {
+                    animationStart = elapsed;
+                    animationDuration = options.duration;
+                    for (const [index, [name, property, end]] of properties.entries()) {
+                        transitions.set(name, {
+                            property, start: this[property], end, startedAt: elapsed,
+                            duration: options.duration, finish: index === 0 ? finish : null,
+                        });
+                    }
                     return;
                 }
-                if (target !== undefined) this.translation_y = target;
-                if (options.opacity !== undefined) this.opacity = options.opacity;
+                for (const [, property, end] of properties) this[property] = end;
                 finish(true);
             },
             advanceAnimation(progress) {
-                if (!transition) return;
-                const { start, target, finish } = transition;
-                this.translation_y = start + (target - start) * progress;
-                if (progress === 1) {
-                    transition = null;
-                    finish(true);
+                elapsed = Math.max(elapsed, animationStart + animationDuration * progress);
+                const completed = [];
+                for (const [name, transition] of transitions) {
+                    const { property, start, end, startedAt, duration } = transition;
+                    const fraction = Math.min(1, (elapsed - startedAt) / duration);
+                    this[property] = start + (end - start) * fraction;
+                    if (fraction === 1) completed.push([name, transition]);
+                }
+                for (const [name, transition] of completed) {
+                    if (transitions.get(name) !== transition) continue;
+                    transitions.delete(name);
+                    transition.finish?.(true);
                 }
             },
             destroy() {
                 this.destroyed = true;
                 this.mapped = false;
                 this.emit("destroy");
-                transition = null;
+                transitions.clear();
+            },
+        });
+        Object.defineProperty(actor, "opacity", {
+            get() { return opacity; },
+            set(value) {
+                assert.equal(this.destroyed, false);
+                if (opacity === value) return;
+                opacity = value;
+                this.emit("notify::opacity");
             },
         });
         Object.defineProperty(actor, "translation_y", {
@@ -475,12 +515,14 @@ function windowShape(window) {
     };
 }
 
-function assertMaximizedOnMonitor(window, monitor) {
+function assertMaximizedOnMonitor(window, monitor, panelReleased = false) {
     assert.equal(window.get_monitor(), monitor, "logical monitor after applying geometry");
     assert.deepEqual(windowShape(window), {
         axes: [true, true],
         fullscreen: false,
-        frame: monitor === 0 ? { x: 0, y: 24, width: 1600, height: 876 } : monitorFrames[1],
+        frame: monitor === 0 && !panelReleased
+            ? { x: 0, y: 24, width: 1600, height: 876 }
+            : monitorFrames[monitor],
     });
 }
 
@@ -498,6 +540,1564 @@ async function launchManagedWindow(f, terminal) {
     assert.equal(f.launches, 1);
     assert.deepEqual(showStarts(terminal), [1, 1]);
 }
+
+async function panelFrameFixture(t) {
+    const f = fixture(48);
+    globalThis.shellFixture = f.host;
+    const { default: Extension } = await import("../src/extension.js");
+    const extension = new Extension();
+    f.settings.set("terminal-id", "foot.desktop");
+    f.settings.set(setting, true);
+    f.host.activateWindow = window => {
+        window.activations++;
+        window.unminimize();
+    };
+    t.after(() => extension.disable());
+    return { ...f, extension };
+}
+
+function preparePanelFrame(terminal) {
+    const actor = terminal.get_compositor_private();
+    const area = terminal.get_work_area_for_monitor(terminal.get_monitor());
+    const oldFrame = terminal.get_frame_rect();
+    if (terminal.is_maximized() && !terminal.fullscreen && (oldFrame.y !== area.y || oldFrame.height !== area.height)) {
+        terminal.move_resize_frame(false, area.x, area.y, area.width, area.height);
+        terminal.emit("size-changed");
+    }
+    if (terminal.is_maximized() && !terminal.fullscreen && (actor.y !== area.y || actor.height !== area.height)) {
+        Object.assign(actor, area);
+        actor.emit("notify::allocation");
+    }
+}
+
+function deferPanelPlacement(terminal) {
+    const moveResize = terminal.move_resize_frame.bind(terminal);
+    let request;
+    terminal.move_resize_frame = (...args) => { request = args; };
+    return {
+        apply() {
+            assert.ok(request, "recall requests the updated work area for the same window");
+            moveResize(...request);
+        },
+        restore() { terminal.move_resize_frame = moveResize; },
+    };
+}
+
+function emitPlacementNotifications(terminal) {
+    terminal.emit("position-changed");
+    terminal.emit("size-changed");
+    terminal.get_compositor_private().emit("notify::allocation");
+}
+
+function paintPanelFrame(f, terminal, progress) {
+    const actor = terminal.get_compositor_private();
+    if (progress !== undefined) actor.advanceAnimation(progress);
+    const clip = actor.get_clip();
+    const [, pivotY] = actor.get_pivot_point();
+    const actorTop = actor.y + actor.translation_y + pivotY * actor.height * (1 - actor.scale_y);
+    const monitorTop = monitorFrames[terminal.get_monitor()].y;
+    const visibleTop = Math.max(monitorTop, actorTop + (clip?.[1] ?? 0) * actor.scale_y);
+    const visibleBottom = actorTop + (clip ? clip[1] + clip[3] : actor.height) * actor.scale_y;
+    return {
+        panel: [f.panel.visible, f.tracked.affectsStruts],
+        areaTop: terminal.get_work_area_for_monitor(terminal.get_monitor()).y,
+        frameTop: terminal.get_frame_rect().y,
+        visibleTop: terminal.showing_on_its_workspace() && actor.mapped && actor.opacity > 0 && visibleBottom > visibleTop
+            ? visibleTop
+            : null,
+    };
+}
+
+async function launchAfterDisablingPanelMode(f, wait, completion, { by, progress = 0.5, autoHide = true } = {}) {
+    const terminal = f.createWindow("new terminal");
+    const actor = terminal.get_compositor_private();
+    terminal.geometry = { x: 50, y: 80, width: 780, height: 540 };
+    actor.mapped = wait === "size";
+    actor.opacity = 180;
+    actor.deferAnimations = true;
+    let launches = 0;
+    f.onLaunch(() => {
+        launches++;
+        f.windows.push(terminal);
+        f.app.emit("windows-changed");
+    });
+    f.extension.enable();
+    await f.pressShortcut();
+    assert.equal(actor.opacity, 0);
+    assert.deepEqual(showStarts(terminal), [0, 0]);
+
+    if (wait === "size") {
+        assert.equal(terminal.listenerCount("size-changed"), 1);
+        const maximizedFrame = terminal.get_frame_rect();
+        f.settings.set(setting, false);
+        terminal.geometry = maximizedFrame;
+        terminal.emit("size-changed");
+        assert.equal(terminal.listenerCount("size-changed"), 1);
+        assert.deepEqual(showStarts(terminal), [0, 0]);
+        if (completion === "signal") terminal.emit("size-changed");
+        else f.flush(0, 500);
+    } else {
+        const wm = f.host.shell.window_manager;
+        assert.equal(wm.listenerCount("map"), 1);
+        f.settings.set(setting, false);
+        assert.deepEqual(showStarts(terminal), [0, 0]);
+        f.mapWindow(terminal);
+        wm.emit("map", actor);
+        assert.equal(actor.listenerCount("stage-views-changed"), 1);
+        assert.deepEqual(showStarts(terminal), [0, 0]);
+        if (completion === "signal") actor.emit("stage-views-changed");
+        else f.flush(0, 5000);
+    }
+
+    assert.deepEqual(showStarts(terminal), [1, 1]);
+    assert.deepEqual(windowShape(terminal), {
+        axes: [false, false], fullscreen: false,
+        frame: { x: 320, y: 24, width: 960, height: 438 },
+    });
+    assert.equal(actor.opacity, 0);
+    assert.equal(actor.translation_y, -actor.height);
+    assert.equal(actor.lastDuration, f.settings.get_int("animation-time"));
+    f.focus(terminal);
+    const oldFrame = { panel: [true, true], areaTop: 24, frameTop: 24, visibleTop: 24 };
+    assert.deepEqual(paintPanelFrame(f, terminal, progress), {
+        ...oldFrame, visibleTop: progress > 0 ? 24 : null,
+    });
+    assert.equal(actor.opacity, 255 * progress);
+    assert.equal(actor.translation_y, -actor.height * (1 - progress));
+    const entrance = actor.get_transition("translation-y");
+    const fade = actor.get_transition("opacity");
+    const hides = by === "shortcut" || (by === "focus loss" && autoHide);
+    if (by === "shortcut") {
+        await f.pressShortcut();
+    } else if (by === "focus loss") {
+        f.settings.set("auto-hide-window", autoHide);
+        f.focus(f.createWindow("other window"));
+        await setImmediate();
+        f.settings.set("auto-hide-window", false);
+    }
+    assert.equal(actor.hideAnimations, Number(hides));
+    if (hides) {
+        assert.notEqual(actor.get_transition("translation-y"), entrance);
+        assert.ok(actor.get_transition("translation-y"));
+        assert.equal(actor.get_transition("opacity"), fade);
+        assert.equal(actor.opacity, 255 * progress);
+        actor.advanceAnimation(0.25);
+        assert.equal(actor.opacity, 255 * (progress + 0.25));
+        assert.ok(actor.translation_y < 0);
+    } else {
+        assert.equal(actor.get_transition("translation-y"), entrance);
+    }
+    assert.equal(terminal.minimizeCalls, 0);
+    actor.advanceAnimation(1);
+    assert.deepEqual([actor.opacity, actor.translation_y], [255, 0]);
+    assert.equal(actor.get_transition("opacity"), null);
+    assert.equal(terminal.minimizeCalls, Number(hides));
+    assert.equal(terminal.is_hidden(), hides);
+
+    emitPlacementNotifications(terminal);
+    actor.emit("stage-views-changed");
+    f.flush(0, 500);
+    f.flush(0, 5000);
+    assert.deepEqual(paintPanelFrame(f, terminal), { ...oldFrame, visibleTop: hides ? null : 24 });
+    assert.deepEqual(showStarts(terminal), [1, 1]);
+    assert.equal(terminal.minimizeCalls, Number(hides));
+    assert.equal(launches, 1);
+    return terminal;
+}
+
+function assertPlacementAfterPanelRelease(f, terminal, foreignTop) {
+    const actor = terminal.get_compositor_private();
+    const assertFrame = frameTop => {
+        assert.deepEqual(paintPanelFrame(f, terminal), {
+            panel: [false, false], areaTop: foreignTop, frameTop, visibleTop: foreignTop,
+        });
+    };
+    assertFrame(24);
+    emitPlacementNotifications(terminal);
+    f.flush(0, 500);
+    assertFrame(24);
+
+    const { x, y, width, height } = terminal.get_work_area_for_monitor(terminal.get_monitor());
+    terminal.move_resize_frame(false, x, y, width, height);
+    terminal.emit("position-changed");
+    assertFrame(foreignTop);
+    preparePanelFrame(terminal);
+    assertFrame(foreignTop);
+    assert.deepEqual([actor.translation_y, actor.scale_y], [0, 1]);
+    assert.deepEqual([f.foreign.affectsStruts, f.foreign.top], [true, foreignTop]);
+}
+
+function assertPanelUnchanged(f, visible = true) {
+    f.flush(200);
+    assert.deepEqual([f.panel.visible, f.tracked.affectsStruts], [visible, true]);
+}
+
+function assertEntranceFrame(f, terminal, top, reserved = false) {
+    assert.equal(paintPanelFrame(f, terminal).visibleTop, null, "old placement must not be drawn");
+    preparePanelFrame(terminal);
+    const initialFrame = paintPanelFrame(f, terminal);
+    const firstVisibleFrame = initialFrame.visibleTop === null ? paintPanelFrame(f, terminal, 0.01) : initialFrame;
+    assert.deepEqual(firstVisibleFrame, {
+        panel: [false, reserved], areaTop: top, frameTop: top, visibleTop: top,
+    });
+    const actor = terminal.get_compositor_private();
+    assert.equal(actor.showAnimations, 1);
+    assert.equal(actor.lastDuration, f.settings.get_int("animation-time"));
+    assert.ok(actor.translation_y < 0, "the entrance slide is still in progress");
+    assert.equal(terminal.is_maximized(), true);
+    assert.equal(terminal.fullscreen, false);
+}
+
+test("launch paints the entrance from the updated work area once the terminal is eligible", async t => {
+    const f = await panelFrameFixture(t);
+    f.extension.enable();
+    const terminal = f.createWindow("new terminal");
+    terminal.minimize();
+    const actor = terminal.get_compositor_private();
+    actor.deferAnimations = true;
+    let launches = 0;
+    f.onLaunch(() => { launches++; });
+
+    const launch = f.pressShortcut();
+    await setImmediate();
+    await f.pressShortcut();
+    assert.equal(launches, 1);
+    assert.equal(actor.hideAnimations, 0);
+    assertPanelUnchanged(f);
+    f.windows.push(terminal);
+    f.app.emit("windows-changed");
+    await launch;
+    assertPanelUnchanged(f);
+
+    f.mapWindow(terminal);
+    f.host.shell.window_manager.emit("map", actor);
+    actor.emit("stage-views-changed");
+    terminal.emit("size-changed");
+    f.showWindow(terminal);
+    assertPanelUnchanged(f);
+    const beforeFocus = paintPanelFrame(f, terminal, 0.01);
+
+    f.focus(terminal);
+    const { minimizeCalls } = terminal;
+    assert.deepEqual(paintPanelFrame(f, terminal), {
+        panel: [false, false], areaTop: 0, frameTop: 24, visibleTop: null,
+    });
+    f.flush(0, 500);
+    assert.equal(terminal.minimizeCalls, minimizeCalls);
+    const { x, y, width, height } = terminal.get_work_area_for_monitor(0);
+    terminal.move_resize_frame(false, x, y, width, height);
+    terminal.emit("position-changed");
+    assert.equal(actor.y, 24);
+    assert.equal(actor.showAnimations, 0);
+    assertEntranceFrame(f, terminal, 0);
+    assert.equal(beforeFocus.visibleTop, null, "the launch must not paint the terminal before it is eligible");
+});
+
+async function beginLaunchPlacement(f) {
+    f.foreign.top = 12;
+    f.host.layoutManager._updateRegions();
+    const terminal = f.createWindow("new terminal");
+    const actor = terminal.get_compositor_private();
+    actor.deferAnimations = true;
+    f.onLaunch(() => {
+        f.windows.push(terminal);
+        f.app.emit("windows-changed");
+    });
+    f.extension.enable();
+    await f.pressShortcut();
+    return { terminal, actor };
+}
+
+function notifyLaunchPlacement(f, terminal, actor) {
+    const area = terminal.get_work_area_for_monitor(terminal.get_monitor());
+    terminal.move_resize_frame(false, area.x, area.y, area.width, area.height);
+    for (const signal of ["position-changed", "size-changed"]) {
+        terminal.emit(signal);
+        assert.equal(paintPanelFrame(f, terminal, 0.5).visibleTop, null, signal);
+    }
+    Object.assign(actor, terminal.get_buffer_rect());
+    actor.emit("notify::allocation");
+    assert.equal(paintPanelFrame(f, terminal, 1).visibleTop, null, "allocation");
+}
+
+for (const firstNotification of ["during", "after"]) {
+    test(`launch does not paint when its first delayed placement notification arrives ${firstNotification} overview`, async t => {
+        const f = await panelFrameFixture(t);
+        const { terminal, actor } = await beginLaunchPlacement(f);
+        terminal.emit("size-changed");
+        f.focus(terminal);
+        assert.deepEqual(paintPanelFrame(f, terminal), {
+            panel: [false, false], areaTop: 12, frameTop: 24, visibleTop: null,
+        });
+        f.host.overview.visible = true;
+        f.host.overview.emit("showing");
+        assert.deepEqual([f.panel.visible, f.tracked.affectsStruts], [true, true]);
+        assert.equal(paintPanelFrame(f, terminal).visibleTop, null);
+        if (firstNotification === "during") notifyLaunchPlacement(f, terminal, actor);
+        f.host.overview.visible = false;
+        f.host.overview.emit("hidden");
+        notifyLaunchPlacement(f, terminal, actor);
+        assert.deepEqual([terminal.minimized, terminal.minimizeCalls, actor.showAnimations], [true, 1, 0]);
+        assert.deepEqual([f.panel.visible, f.tracked.affectsStruts, f.foreign.affectsStruts, f.foreign.top], [true, true, true, 12]);
+    });
+}
+
+for (const delayedUnmap of [false, true]) {
+    test(`launch interruption on disable does not expose the actor with ${delayedUnmap ? "delayed" : "synchronous"} unmap`, async t => {
+        const f = await panelFrameFixture(t);
+        const { terminal, actor } = await beginLaunchPlacement(f);
+        terminal.emit("size-changed");
+        f.focus(terminal);
+        assert.deepEqual(paintPanelFrame(f, terminal), {
+            panel: [false, false], areaTop: 12, frameTop: 24, visibleTop: null,
+        });
+        terminal.deferMinimizeUnmap = delayedUnmap;
+        f.extension.disable();
+        assert.equal(paintPanelFrame(f, terminal).visibleTop, null, "disable must not expose the launch");
+        assert.equal(actor.mapped && actor.opacity > 0, false, "a still-mapped actor must remain transparent");
+        assert.deepEqual([terminal.minimized, terminal.minimizeCalls, actor.mapped], [true, 1, delayedUnmap]);
+        if (delayedUnmap) {
+            actor.mapped = false;
+            actor.emit("notify::mapped");
+        }
+        assert.equal(actor.opacity, 255);
+        assert.deepEqual([f.panel.visible, f.tracked.affectsStruts, f.foreign.affectsStruts, f.foreign.top], [true, true, true, 12]);
+        f.extension.enable();
+        notifyLaunchPlacement(f, terminal, actor);
+        assert.equal(terminal.minimized, true);
+    });
+}
+
+for (const panelMode of [true, false]) {
+    test(`a new shortcut replaces the interrupted launch before unmap with panel mode ${panelMode ? "on" : "off"}`, async t => {
+        const f = await panelFrameFixture(t);
+        const { terminal, actor } = await beginLaunchPlacement(f);
+        terminal.emit("size-changed");
+        f.focus(terminal);
+        terminal.deferMinimizeUnmap = true;
+        f.extension.disable();
+        assert.deepEqual([terminal.minimized, actor.mapped, actor.opacity], [true, true, 0]);
+        f.settings.set(setting, panelMode);
+        f.extension.enable();
+        await f.pressShortcut();
+        actor.mapped = false;
+        actor.emit("notify::mapped");
+        if (panelMode) assert.equal(actor.opacity, 0);
+        f.revealWindow(terminal);
+        if (panelMode) assertEntranceFrame(f, terminal, 12);
+        actor.advanceAnimation(1);
+        assert.deepEqual([actor.opacity, actor.showAnimations, terminal.minimizeCalls], [255, 1, 1]);
+        assert.notEqual(paintPanelFrame(f, terminal).visibleTop, null);
+        assert.deepEqual(f.app.get_windows(), [terminal]);
+        assert.equal(terminal.get_compositor_private(), actor);
+    });
+}
+
+test("closing an interrupted launch discards the pending opacity restoration", async t => {
+    const f = await panelFrameFixture(t);
+    const { terminal, actor } = await beginLaunchPlacement(f);
+    terminal.emit("size-changed");
+    f.focus(terminal);
+    terminal.deferMinimizeUnmap = true;
+    f.focus(f.createWindow("other window"));
+    assert.deepEqual([terminal.minimized, actor.mapped, actor.opacity], [true, true, 0]);
+    terminal.close(true);
+    actor.mapped = false;
+    actor.emit("notify::mapped");
+    assert.equal(actor.opacity, 0);
+    actor.advanceAnimation(1);
+    assert.equal(actor.destroyed, true);
+    assert.deepEqual([terminal.minimizeCalls, actor.showAnimations], [1, 0]);
+});
+
+for (const focusBeforeRegistration of [true, false]) {
+    test(`launch records applicability when focus arrives ${focusBeforeRegistration ? "before" : "after"} entrance registration`, async t => {
+        const f = await panelFrameFixture(t);
+        const { terminal, actor } = await beginLaunchPlacement(f);
+        if (focusBeforeRegistration) f.focus(terminal);
+        assert.deepEqual([f.panel.visible, f.tracked.affectsStruts], [true, true]);
+        f.host.activateWindow = () => {
+            if (!focusBeforeRegistration) f.focus(terminal);
+            assert.deepEqual([f.panel.visible, f.tracked.affectsStruts], [false, false]);
+            assert.equal(paintPanelFrame(f, terminal).visibleTop, null);
+            f.host.overview.visible = true;
+            f.host.overview.emit("showing");
+        };
+        terminal.emit("size-changed");
+        notifyLaunchPlacement(f, terminal, actor);
+        assert.deepEqual([terminal.minimized, terminal.minimizeCalls, actor.showAnimations], [true, 1, 0]);
+        assert.deepEqual([f.panel.visible, f.tracked.affectsStruts, f.foreign.affectsStruts, f.foreign.top], [true, true, true, 12]);
+    });
+}
+
+for (const [name, interrupt] of [
+    ["lock", f => {
+        f.host.sessionMode.isLocked = true;
+        f.host.sessionMode.emit("updated");
+        return () => {
+            f.host.sessionMode.isLocked = false;
+            f.host.sessionMode.emit("updated");
+        };
+    }],
+    ...["horizontally", "vertically"].map(axis => [
+        `unmaximize ${axis}`, (_f, terminal) => {
+            const prop = `maximized_${axis}`;
+            const signal = `notify::maximized-${axis}`;
+            terminal[prop] = false;
+            terminal.emit(signal);
+            return () => {
+                terminal[prop] = true;
+                terminal.emit(signal);
+            };
+        },
+    ]),
+    ["fullscreen", (f, terminal) => {
+        f.primaryMonitor.inFullscreen = true;
+        terminal.make_fullscreen();
+        return () => {
+            terminal.unmake_fullscreen();
+            f.primaryMonitor.inFullscreen = false;
+            f.panel.visible = true;
+            f.panel.emit("notify::visible");
+        };
+    }],
+    ["monitor mismatch", (f, terminal) => {
+        terminal.move_to_monitor(1);
+        f.host.shell.display.emit("window-entered-monitor", 1, terminal);
+        return () => {
+            terminal.move_to_monitor(0);
+            f.host.shell.display.emit("window-entered-monitor", 0, terminal);
+        };
+    }],
+    ["panel removal", f => {
+        const layout = f.host.layoutManager;
+        layout._trackedActors = [f.foreign];
+        layout.emit("monitors-changed");
+        return () => {
+            assert.deepEqual(layout._trackedActors, [f.foreign]);
+            assert.equal(f.tracked.affectsStruts, false);
+            layout._trackedActors = [f.foreign, f.tracked];
+            f.tracked.affectsStruts = true;
+            layout._updateRegions();
+            layout.emit("monitors-changed");
+        };
+    }],
+    ["workspace mismatch", (f, terminal) => {
+        const located = terminal.located_on_workspace;
+        terminal.located_on_workspace = () => false;
+        f.host.shell.workspace_manager.emit("active-workspace-changed");
+        return () => {
+            terminal.located_on_workspace = located;
+            f.host.shell.workspace_manager.emit("active-workspace-changed");
+        };
+    }],
+    ["unmap", (f, terminal, actor) => {
+        actor.mapped = false;
+        actor.emit("notify::mapped");
+        return () => f.mapWindow(terminal);
+    }],
+    ["external minimize", (_f, terminal) => {
+        terminal.minimize();
+        return () => {};
+    }],
+    ["focus loss with auto-hide disabled", f => {
+        assert.equal(f.settings.get_boolean("auto-hide-window"), false);
+        f.focus(f.createWindow("other window"));
+        return () => {};
+    }],
+    ["disable panel mode", f => {
+        f.settings.set(setting, false);
+        return () => f.settings.set(setting, true);
+    }],
+]) {
+    test(`launch stays hidden after interruption by ${name}`, async t => {
+        const f = await panelFrameFixture(t);
+        const { terminal, actor } = await beginLaunchPlacement(f);
+        terminal.emit("size-changed");
+        f.focus(terminal);
+        assert.deepEqual([terminal.minimized, terminal.has_focus(), actor.mapped], [false, true, true]);
+        assert.deepEqual(paintPanelFrame(f, terminal), {
+            panel: [false, false], areaTop: 12, frameTop: 24, visibleTop: null,
+        });
+        assert.deepEqual([f.foreign.affectsStruts, f.foreign.top], [true, 12]);
+
+        const recover = interrupt(f, terminal, actor);
+        const expectedPanel = [name !== "fullscreen", name !== "panel removal"];
+        const assertInterrupted = panel => {
+            assert.deepEqual([terminal.minimized, terminal.minimizeCalls, actor.showAnimations], [true, 1, 0]);
+            assert.equal(terminal.get_compositor_private(), actor);
+            assert.deepEqual(f.app.get_windows(), [terminal]);
+            assert.equal(paintPanelFrame(f, terminal).visibleTop, null);
+            assert.deepEqual([f.panel.visible, f.tracked.affectsStruts], panel);
+            assert.deepEqual([f.foreign.affectsStruts, f.foreign.top], [true, 12]);
+        };
+        assertInterrupted(expectedPanel);
+        notifyLaunchPlacement(f, terminal, actor);
+        assertInterrupted(expectedPanel);
+        recover();
+        notifyLaunchPlacement(f, terminal, actor);
+        assertInterrupted([true, true]);
+    });
+}
+
+test("launch closes before its first frame without exposing the actor", async t => {
+    const f = await panelFrameFixture(t);
+    const { terminal, actor } = await beginLaunchPlacement(f);
+    terminal.emit("size-changed");
+    f.focus(terminal);
+    assert.deepEqual(paintPanelFrame(f, terminal), {
+        panel: [false, false], areaTop: 12, frameTop: 24, visibleTop: null,
+    });
+    terminal.connect("unmanaging", () => {
+        assert.equal(paintPanelFrame(f, terminal, 0.5).visibleTop, null);
+        assert.equal(actor.opacity, 0);
+    });
+    terminal.close(true);
+    actor.advanceAnimation(0.5);
+    assert.equal(actor.opacity, 0);
+    actor.advanceAnimation(1);
+    assert.equal(actor.destroyed, true);
+    assert.deepEqual([terminal.minimizeCalls, actor.showAnimations], [0, 0]);
+    assert.deepEqual([f.panel.visible, f.tracked.affectsStruts, f.foreign.affectsStruts, f.foreign.top], [true, true, true, 12]);
+});
+
+test("launch interruption does not add a reservation to an initially unreserved panel", async t => {
+    const f = await panelFrameFixture(t);
+    f.tracked.affectsStruts = false;
+    const { terminal, actor } = await beginLaunchPlacement(f);
+    terminal.emit("size-changed");
+    f.focus(terminal);
+    assert.deepEqual(paintPanelFrame(f, terminal), {
+        panel: [false, false], areaTop: 12, frameTop: 12, visibleTop: null,
+    });
+    f.extension.disable();
+    notifyLaunchPlacement(f, terminal, actor);
+    assert.deepEqual([terminal.minimized, terminal.minimizeCalls, actor.showAnimations], [true, 1, 0]);
+    assert.deepEqual([f.panel.visible, f.tracked.affectsStruts, f.foreign.affectsStruts, f.foreign.top], [true, false, true, 12]);
+});
+
+test("a workspace switch does not interrupt a launch that remains on the active workspace", async t => {
+    const f = await panelFrameFixture(t);
+    const { terminal } = await beginLaunchPlacement(f);
+    terminal.emit("size-changed");
+    f.focus(terminal);
+    assert.equal(paintPanelFrame(f, terminal).visibleTop, null);
+    const manager = f.host.shell.workspace_manager;
+    manager.get_active_workspace = () => ({});
+    terminal.located_on_workspace = () => true;
+    manager.emit("active-workspace-changed");
+    f.flush(0, 500);
+    assertEntranceFrame(f, terminal, 12);
+    assert.equal(terminal.minimizeCalls, 0);
+});
+
+test("a launch on a monitor without the target panel still paints its entrance", async t => {
+    const f = await panelFrameFixture(t);
+    f.settings.set("monitor-screen", 1);
+    const { terminal, actor } = await beginLaunchPlacement(f);
+    terminal.emit("size-changed");
+    preparePanelFrame(terminal);
+    f.focus(terminal);
+    assert.deepEqual(paintPanelFrame(f, terminal, 0.01), {
+        panel: [true, true], areaTop: 0, frameTop: 0, visibleTop: 0,
+    });
+    assert.deepEqual([terminal.minimizeCalls, actor.showAnimations, terminal.get_monitor()], [0, 1, 1]);
+    assert.deepEqual([f.foreign.affectsStruts, f.foreign.top], [true, 12]);
+});
+
+for (const panelVisible of [true, false]) {
+    test(`launch uses the remaining reservations when the panel starts ${panelVisible ? "visible" : "hidden"}`, async t => {
+        const f = await panelFrameFixture(t);
+        f.panel.visible = panelVisible;
+        f.foreign.top = 12;
+        const terminal = f.createWindow("new terminal");
+        terminal.get_compositor_private().deferAnimations = true;
+        f.onLaunch(() => {
+            f.windows.push(terminal);
+            f.app.emit("windows-changed");
+        });
+        f.extension.enable();
+        await f.pressShortcut();
+        terminal.emit("size-changed");
+        f.focus(terminal);
+        assertEntranceFrame(f, terminal, panelVisible ? 12 : 24, !panelVisible);
+        assert.equal(f.foreign.affectsStruts, true);
+        assert.equal(terminal.minimizeCalls, 0);
+    });
+}
+
+for (const failActivation of [false, true]) {
+    test(`launch does not paint on ${failActivation ? "activation error" : "activation without mapping"}`, async t => {
+        const f = await panelFrameFixture(t);
+        const terminal = f.createWindow("new terminal");
+        terminal.minimize();
+        const actor = terminal.get_compositor_private();
+        actor.deferAnimations = true;
+        const error = new Error("activation failed");
+        if (failActivation) f.host.activateWindow = () => { throw error; };
+        f.onLaunch(() => {
+            f.windows.push(terminal);
+            f.app.emit("windows-changed");
+        });
+        f.extension.enable();
+        await f.pressShortcut();
+        f.flush(0, 5000);
+        terminal.unminimize();
+        f.showWindow(terminal);
+        f.focus(terminal);
+        if (failActivation) {
+            assert.throws(() => terminal.emit("size-changed"), cause => cause === error);
+        } else {
+            terminal.emit("size-changed");
+            assert.equal(terminal.minimized, false);
+            f.flush(0, 500);
+        }
+        assert.equal(terminal.minimized, true);
+        assert.equal(terminal.minimizeCalls, 2);
+        f.mapWindow(terminal);
+        emitPlacementNotifications(terminal);
+        assert.deepEqual([actor.showAnimations, f.panel.visible, f.tracked.affectsStruts], [0, true, true]);
+        assert.equal(paintPanelFrame(f, terminal).visibleTop, null);
+    });
+}
+
+test("three presses of the same shortcut recall the launched window after delayed placement", async t => {
+    const f = await panelFrameFixture(t);
+    f.extension.enable();
+    assert.deepEqual(f.app.get_windows(), []);
+    assert.equal(f.foreign.top, 0);
+    assertPanelUnchanged(f);
+
+    const terminal = f.createWindow("new terminal");
+    const actor = terminal.get_compositor_private();
+    actor.deferAnimations = true;
+    let launches = 0;
+    f.onLaunch(() => {
+        launches++;
+        f.windows.push(terminal);
+        f.app.emit("windows-changed");
+    });
+
+    await f.pressShortcut();
+    terminal.emit("size-changed");
+    f.focus(terminal);
+    assertEntranceFrame(f, terminal, 0);
+    actor.advanceAnimation(1);
+
+    await f.pressShortcut();
+    assert.equal(actor.hideAnimations, 1);
+    const hideFrame = paintPanelFrame(f, terminal, 0.5);
+    assert.equal(hideFrame.visibleTop, 0);
+    assert.deepEqual(hideFrame.panel, [false, false]);
+    actor.advanceAnimation(1);
+    preparePanelFrame(terminal);
+    assert.deepEqual(paintPanelFrame(f, terminal), {
+        panel: [true, true], areaTop: 24, frameTop: 24, visibleTop: null,
+    });
+    assert.equal(terminal.minimized, true);
+
+    const placement = deferPanelPlacement(terminal);
+    await f.pressShortcut();
+    assertPanelUnchanged(f);
+    f.revealWindow(terminal);
+    assert.deepEqual(paintPanelFrame(f, terminal), {
+        panel: [false, false], areaTop: 0, frameTop: 24, visibleTop: null,
+    });
+    assert.equal(actor.y, 24);
+
+    f.flush(0, 500);
+    assert.equal(terminal.minimized, false, "delayed placement must not undo the recall");
+    f.host.shell.display.emit("workareas-changed");
+    placement.apply();
+    terminal.emit("position-changed");
+    assert.deepEqual(paintPanelFrame(f, terminal), {
+        panel: [false, false], areaTop: 0, frameTop: 0, visibleTop: null,
+    });
+    assert.equal(actor.y, 24);
+    assert.equal(actor.showAnimations, 1);
+
+    Object.assign(actor, terminal.get_buffer_rect());
+    actor.emit("notify::allocation");
+    const firstVisibleFrame = paintPanelFrame(f, terminal, 0.01);
+    assert.deepEqual(firstVisibleFrame, {
+        panel: [false, false], areaTop: 0, frameTop: 0, visibleTop: 0,
+    });
+    assert.ok(actor.translation_y < 0);
+    assert.equal(actor.lastDuration, f.settings.get_int("animation-time"));
+    actor.advanceAnimation(1);
+    f.flush(0, 500);
+    assert.deepEqual(paintPanelFrame(f, terminal), firstVisibleFrame);
+    assert.deepEqual(showStarts(terminal), [2, 2]);
+    assert.equal(f.app.get_windows()[0], terminal);
+    assert.equal(terminal.get_compositor_private(), actor);
+    assert.equal(launches, 1);
+    assert.equal(terminal.minimizeCalls, 1);
+    assert.equal(terminal.has_focus(), true);
+    assertMaximizedOnMonitor(terminal, 0, true);
+});
+
+test("launch leaves the panel alone while its destination monitor is unresolved", async t => {
+    const f = await panelFrameFixture(t);
+    f.settings.set("monitor-screen", 1);
+    f.extension.enable();
+    const terminal = f.createWindow("new terminal");
+    terminal.maximize(3);
+    f.focus(terminal);
+
+    const launch = f.pressShortcut();
+    await setImmediate();
+    f.windows.push(terminal);
+    f.app.emit("windows-changed");
+    assert.equal(terminal.get_monitor(), 0);
+    assertPanelUnchanged(f);
+
+    await launch;
+    terminal.emit("size-changed");
+    assertMaximizedOnMonitor(terminal, 1);
+    assertPanelUnchanged(f);
+});
+
+for (const [name, foreignTop, panelVisible] of [
+    ["recall paints the entrance after shown, mapped and focus are established", 0, true],
+    ["recall preserves a foreign top reservation in the first visible frame", 12, true],
+    ["recall keeps the reservation of an already hidden panel in the first visible frame", 12, false],
+]) {
+    test(name, async t => {
+        const f = await panelFrameFixture(t);
+        f.foreign.top = foreignTop;
+        f.panel.visible = panelVisible;
+        const terminal = f.createWindow("quake-terminal");
+        terminal.maximize(3);
+        terminal.minimize();
+        terminal.get_compositor_private().deferAnimations = true;
+        f.windows.push(terminal);
+        f.extension.enable();
+
+        await f.pressShortcut();
+        assertPanelUnchanged(f, panelVisible);
+        f.focus(terminal);
+        assertPanelUnchanged(f, panelVisible);
+        f.showWindow(terminal);
+        assertPanelUnchanged(f, panelVisible);
+
+        f.mapWindow(terminal);
+        assertEntranceFrame(f, terminal, panelVisible ? foreignTop : 24, !panelVisible);
+        assert.equal(f.foreign.affectsStruts, true);
+    });
+}
+
+for (const viaShortcut of [false, true]) {
+    test(viaShortcut
+        ? "shortcut focus return updates the first frame without an entrance slide"
+        : "ordinary focus return updates the first frame without an entrance slide", async t => {
+        const f = await panelFrameFixture(t);
+        const terminal = f.createWindow("quake-terminal");
+        terminal.maximize(3);
+        f.windows.push(terminal);
+        f.focus(terminal);
+        f.extension.enable();
+        f.flush(200);
+        preparePanelFrame(terminal);
+        assert.deepEqual(paintPanelFrame(f, terminal, 0), {
+            panel: [false, false], areaTop: 0, frameTop: 0, visibleTop: 0,
+        });
+
+        const other = f.createWindow("other window");
+        f.focus(other);
+        assertPanelUnchanged(f);
+        preparePanelFrame(terminal);
+        assert.equal(paintPanelFrame(f, terminal, 0).visibleTop, 24);
+        const { showAnimations } = terminal.get_compositor_private();
+        if (viaShortcut) {
+            await f.pressShortcut();
+            assert.equal(terminal.activations, 1);
+            assert.equal(f.host.shell.display.focus_window, other);
+            assertPanelUnchanged(f);
+        }
+
+        f.focus(terminal);
+        const actor = terminal.get_compositor_private();
+        assert.equal(actor.showAnimations, showAnimations);
+        assert.deepEqual(paintPanelFrame(f, terminal, 0), {
+            panel: [false, false], areaTop: 0, frameTop: 24, visibleTop: 0,
+        });
+        assert.ok(Math.abs(actor.y + actor.translation_y + actor.height * actor.scale_y - 900) < 0.001);
+
+        terminal.move_resize_frame(false, 0, 0, 1600, 900);
+        terminal.emit("position-changed");
+        assert.deepEqual(paintPanelFrame(f, terminal, 0), {
+            panel: [false, false], areaTop: 0, frameTop: 0, visibleTop: 0,
+        });
+        assert.ok(Math.abs(actor.y + actor.translation_y + actor.height * actor.scale_y - 900) < 0.001);
+
+        preparePanelFrame(terminal);
+        assert.deepEqual(paintPanelFrame(f, terminal, 0), {
+            panel: [false, false], areaTop: 0, frameTop: 0, visibleTop: 0,
+        });
+        assert.deepEqual([actor.translation_y, actor.scale_y, actor.showAnimations], [0, 1, showAnimations]);
+    });
+}
+
+for (const [wait, completion, viaShortcut, foreignTop, interruption] of [
+    ["size", "signal", false, 0],
+    ["size", "timeout", false, 0],
+    ["size", "signal", false, 12],
+    ["size", "signal", true, 0],
+    ["size", "signal", true, 12],
+    ["map", "signal", false, 0],
+    ["map", "timeout", false, 0],
+    ["size", "signal", false, 0, { by: "shortcut" }],
+    ["size", "signal", false, 12, { by: "focus loss" }],
+    ["size", "signal", true, 0, { by: "focus loss" }],
+    ["size", "signal", true, 12, { by: "shortcut" }],
+    ["size", "signal", true, 0, { by: "focus loss", autoHide: false }],
+    ["map", "timeout", false, 0, { by: "shortcut" }],
+]) {
+    const operation = viaShortcut ? "shortcut focus return" : "ordinary focus return";
+    const interruptionLabel = interruption?.by === "focus loss"
+        ? `, focus loss with auto-hide ${interruption.autoHide ?? true}`
+        : interruption ? ", shortcut interrupted entrance" : "";
+    test(`${operation} after disabling panel mode during launch: ${wait} wait, ${completion}, other reservation ${foreignTop}${interruptionLabel}`, async t => {
+        const f = await panelFrameFixture(t);
+        f.foreign.top = foreignTop;
+        f.settings.set("auto-hide-window", false);
+        f.settings.set("hide-on-toggle-without-focus", false);
+        const terminal = await launchAfterDisablingPanelMode(f, wait, completion, interruption);
+        const actor = terminal.get_compositor_private();
+        const entrances = terminal.is_hidden() ? 2 : 1;
+        if (terminal.is_hidden()) {
+            assert.equal(terminal.minimizeCalls, 1);
+            await f.pressShortcut();
+            f.revealWindow(terminal);
+            assert.deepEqual(showStarts(terminal), [2, 2]);
+        }
+        const other = f.createWindow("other window");
+        f.focus(other);
+        f.settings.set(setting, true);
+        preparePanelFrame(terminal);
+        const beforeFocus = { panel: [true, true], areaTop: 24, frameTop: 24, visibleTop: 24 };
+        assert.deepEqual(paintPanelFrame(f, terminal), beforeFocus);
+        assert.deepEqual(showStarts(terminal), [entrances, entrances]);
+
+        const expectedStarts = [entrances + Number(viaShortcut), entrances];
+        if (viaShortcut) {
+            await f.pressShortcut();
+            assert.deepEqual(showStarts(terminal), expectedStarts);
+            assert.equal(f.host.shell.display.focus_window, other);
+            assert.deepEqual(paintPanelFrame(f, terminal), beforeFocus);
+        }
+        f.focus(terminal);
+        assertPlacementAfterPanelRelease(f, terminal, foreignTop);
+        assert.deepEqual(showStarts(terminal), expectedStarts);
+        assert.deepEqual(f.app.get_windows(), [terminal]);
+        assert.equal(terminal.get_compositor_private(), actor);
+    });
+}
+
+test("focus return preserves another top reservation with an outstanding actor allocation", async t => {
+    const f = await panelFrameFixture(t);
+    f.foreign.top = 12;
+    const terminal = f.createWindow("quake-terminal");
+    terminal.maximize(3);
+    f.windows.push(terminal);
+    f.extension.enable();
+    preparePanelFrame(terminal);
+
+    const actor = terminal.get_compositor_private();
+    const getAllocation = actor.get_allocation_box.bind(actor);
+    let hasAllocation = false;
+    actor.has_allocation = () => hasAllocation;
+    actor.get_allocation_box = () => {
+        hasAllocation = true;
+        return getAllocation();
+    };
+    actor.get_pivot_point = () => [0.5, 0.5];
+
+    f.focus(terminal);
+    const firstFrame = paintPanelFrame(f, terminal);
+    assert.deepEqual(firstFrame.panel, [false, false]);
+    assert.equal(firstFrame.areaTop, 12);
+    assert.equal(firstFrame.frameTop, 24);
+    assert.ok(Math.abs(firstFrame.visibleTop - 12) < 0.001);
+    assert.ok(Math.abs(firstFrame.visibleTop + actor.height * actor.scale_y - 900) < 0.001);
+    assert.equal(f.foreign.affectsStruts, true);
+
+    preparePanelFrame(terminal);
+    assert.deepEqual(paintPanelFrame(f, terminal), {
+        panel: [false, false], areaTop: 12, frameTop: 12, visibleTop: 12,
+    });
+    assert.deepEqual([actor.translation_y, actor.scale_y, actor.showAnimations], [0, 1, 0]);
+});
+
+test("X11 focus return requests normal maximized geometry without transforming the actor", async t => {
+    const f = await panelFrameFixture(t);
+    const terminal = f.createWindow("quake-terminal");
+    terminal.get_client_type = () => 0;
+    terminal.maximize(3);
+    f.windows.push(terminal);
+    f.extension.enable();
+    preparePanelFrame(terminal);
+
+    f.focus(terminal);
+    assert.deepEqual([f.panel.visible, f.tracked.affectsStruts], [false, false]);
+    assert.deepEqual(terminal.get_frame_rect(), { x: 0, y: 0, width: 1600, height: 900 });
+    assert.equal(terminal.is_maximized(), true);
+    assert.equal(terminal.fullscreen, false);
+    const actor = terminal.get_compositor_private();
+    assert.deepEqual([actor.translation_y, actor.scale_y, actor.showAnimations], [0, 1, 0]);
+});
+
+for (const end of ["disable extension", "close window", "disable panel mode", "lose focus", "move monitor"]) {
+    test(`focus return releases its placement while still waiting for allocation: ${end}`, async t => {
+        const f = await panelFrameFixture(t);
+        const terminal = f.createWindow("quake-terminal");
+        terminal.maximize(3);
+        f.windows.push(terminal);
+        f.extension.enable();
+        const actor = terminal.get_compositor_private();
+        preparePanelFrame(terminal);
+
+        f.focus(terminal);
+        assert.deepEqual(paintPanelFrame(f, terminal), {
+            panel: [false, false], areaTop: 0, frameTop: 24, visibleTop: 0,
+        });
+
+        if (end === "disable extension") f.extension.disable();
+        else if (end === "close window") terminal.close();
+        else if (end === "disable panel mode") f.settings.set(setting, false);
+        else if (end === "lose focus") f.focus(null);
+        else {
+            terminal.move_to_monitor(1);
+            f.host.shell.display.emit("window-entered-monitor", 1, terminal);
+        }
+
+        assert.deepEqual([f.panel.visible, f.tracked.affectsStruts], [true, true]);
+        assert.deepEqual([actor.translation_y, actor.scale_y], [0, 1]);
+        terminal.emit("position-changed");
+        terminal.emit("size-changed");
+        actor.emit("notify::allocation");
+        assert.deepEqual([actor.translation_y, actor.scale_y, actor.showAnimations], [0, 1, 0]);
+    });
+}
+
+for (const viaShortcut of [false, true]) {
+    for (const panelVisible of [true, false]) {
+        test(`${viaShortcut ? "shortcut" : "ordinary"} focus return with an initially ${panelVisible ? "visible" : "hidden"} reserved panel`, async t => {
+            const f = await panelFrameFixture(t);
+            f.panel.visible = panelVisible;
+            f.foreign.top = 12;
+            const terminal = f.createWindow("quake-terminal");
+            terminal.maximize(3);
+            f.windows.push(terminal);
+            f.extension.enable();
+            preparePanelFrame(terminal);
+            f.focus(f.createWindow("other window"));
+            const before = { panel: [panelVisible, true], areaTop: 24, frameTop: 24, visibleTop: 24 };
+            if (viaShortcut) {
+                await f.pressShortcut();
+                assert.deepEqual(paintPanelFrame(f, terminal), before);
+                assert.equal(terminal.has_focus(), false);
+            }
+            f.focus(terminal);
+            const actor = terminal.get_compositor_private();
+            assert.deepEqual(paintPanelFrame(f, terminal), panelVisible ? {
+                panel: [false, false], areaTop: 12, frameTop: 24, visibleTop: 12,
+            } : before);
+            assert.equal(f.foreign.affectsStruts, true);
+            assert.equal(actor.showAnimations, 0);
+            if (!panelVisible) assert.deepEqual([actor.translation_y, actor.scale_y], [0, 1]);
+        });
+    }
+}
+
+test("hide during focus return placement: panel originally visible", async t => {
+    const f = await panelFrameFixture(t);
+    f.foreign.top = 12;
+    f.host.layoutManager._updateRegions();
+    const terminal = f.createWindow("quake-terminal");
+    terminal.maximize(3);
+    const actor = terminal.get_compositor_private();
+    actor.deferAnimations = true;
+    f.windows.push(terminal);
+    f.extension.enable();
+    preparePanelFrame(terminal);
+    assert.deepEqual(paintPanelFrame(f, terminal), {
+        panel: [true, true], areaTop: 24, frameTop: 24, visibleTop: 24,
+    });
+
+    f.focus(terminal);
+    emitPlacementNotifications(terminal);
+    f.flush(0, 500);
+    assert.deepEqual(paintPanelFrame(f, terminal), {
+        panel: [false, false], areaTop: 12, frameTop: 24, visibleTop: 12,
+    });
+    assert.ok(actor.scale_y > 1);
+    assert.deepEqual([actor.hideAnimations, terminal.minimizeCalls], [0, 0]);
+
+    await f.pressShortcut();
+    assert.deepEqual([actor.translation_y, actor.scale_y, actor.hideAnimations], [0, 1, 1]);
+    assert.equal(actor.lastDuration, f.settings.get_int("animation-time"));
+    emitPlacementNotifications(terminal);
+    f.host.shell.display.emit("workareas-changed");
+    f.flush(0, 500);
+    actor.advanceAnimation(0.5);
+    assert.equal(actor.translation_y, -actor.height / 2);
+    assert.equal(actor.get_clip()[1], actor.height / 2);
+    assert.equal(actor.scale_y, 1);
+    assert.equal(terminal.hidden, false);
+    assert.equal(terminal.minimizeCalls, 0);
+    assert.deepEqual([f.panel.visible, f.tracked.affectsStruts, f.foreign.affectsStruts], [false, false, true]);
+
+    actor.advanceAnimation(1);
+    assert.equal(terminal.hidden, true);
+    assert.deepEqual(paintPanelFrame(f, terminal), {
+        panel: [true, true], areaTop: 24, frameTop: 24, visibleTop: null,
+    });
+    emitPlacementNotifications(terminal);
+    f.host.shell.display.emit("workareas-changed");
+    f.flush(0, 500);
+    assert.equal(terminal.get_compositor_private(), actor);
+    assert.deepEqual(showStarts(terminal), [0, 0]);
+    assert.deepEqual([actor.translation_y, actor.scale_y, actor.hideAnimations, terminal.minimizeCalls], [0, 1, 1, 1]);
+    assert.deepEqual([f.panel.visible, f.tracked.affectsStruts, f.foreign.affectsStruts], [true, true, true]);
+});
+
+for (const [name, visible, reserved, interrupt] of [
+    ["interrupting recall restores visibility without adding a reservation", true, false, f => {
+        f.extension.disable();
+        return () => f.extension.enable();
+    }],
+    ["interrupting recall preserves the initially hidden panel and its reservation", false, true, f => {
+        f.extension.disable();
+        return () => f.extension.enable();
+    }],
+    ["closing the window while recall waits for allocation restores the panel", true, true, (_f, terminal) => {
+        terminal.close();
+        return null;
+    }],
+    ["disabling panel mode while recall waits for allocation restores the panel", true, true, f => {
+        f.settings.set(setting, false);
+        return () => f.settings.set(setting, true);
+    }],
+    ["opening the overview while recall waits for allocation restores the panel", true, true, f => {
+        f.host.overview.visible = true;
+        f.host.overview.emit("showing");
+        return () => {
+            f.host.overview.visible = false;
+            f.host.overview.emit("hidden");
+        };
+    }],
+    ["locking the session while recall waits for allocation restores the panel", true, true, f => {
+        f.host.sessionMode.isLocked = true;
+        f.host.sessionMode.emit("updated");
+        return () => {
+            f.host.sessionMode.isLocked = false;
+            f.host.sessionMode.emit("updated");
+        };
+    }],
+    ["losing focus while recall waits for allocation restores the panel with auto-hide disabled", true, true, f => {
+        f.focus(f.createWindow("other window"));
+        return () => {};
+    }],
+    ["unmapping a still unminimized recall restores the panel", true, true, (_f, terminal) => {
+        const actor = terminal.get_compositor_private();
+        actor.mapped = false;
+        actor.emit("notify::mapped");
+        return () => {};
+    }],
+    ["an already minimized recall does not minimize again", true, true, (_f, terminal) => {
+        terminal.minimize();
+        return () => {};
+    }],
+    ...["horizontally", "vertically"].map(axis => [
+        `unmaximizing ${axis} while recall waits for allocation restores the panel`,
+        true, true, (_f, terminal) => {
+            const prop = `maximized_${axis}`;
+            const signal = `notify::maximized-${axis}`;
+            terminal[prop] = false;
+            terminal.emit(signal);
+            return () => {
+                terminal[prop] = true;
+                terminal.emit(signal);
+            };
+        },
+    ]),
+    ["fullscreen while recall waits for allocation restores the panel", true, true, (_f, terminal) => {
+        terminal.make_fullscreen();
+        return () => terminal.unmake_fullscreen();
+    }],
+    ["changing the active workspace while recall waits for allocation restores the panel", true, true, f => {
+        const manager = f.host.shell.workspace_manager;
+        const getActive = manager.get_active_workspace;
+        manager.get_active_workspace = () => ({});
+        manager.emit("active-workspace-changed");
+        return () => {
+            manager.get_active_workspace = getActive;
+            manager.emit("active-workspace-changed");
+        };
+    }],
+    ["a monitor mismatch while recall waits for allocation restores the panel", true, true, (f, terminal) => {
+        terminal.move_to_monitor(1);
+        f.host.shell.display.emit("window-entered-monitor", 1, terminal);
+        return () => {
+            terminal.move_to_monitor(0);
+            f.host.shell.display.emit("window-entered-monitor", 0, terminal);
+        };
+    }],
+    ["losing the target panel while recall waits for allocation restores its changes", true, true, f => {
+        f.host.layoutManager.panelBox = {};
+        f.host.layoutManager.emit("monitors-changed");
+        return () => {
+            f.host.layoutManager.panelBox = f.panel;
+            f.host.layoutManager.emit("monitors-changed");
+        };
+    }],
+]) {
+    test(name, async t => {
+        const f = await panelFrameFixture(t);
+        f.panel.visible = visible;
+        f.tracked.affectsStruts = reserved;
+        f.foreign.top = 12;
+        f.host.layoutManager._updateRegions();
+        const terminal = f.createWindow("quake-terminal");
+        terminal.maximize(3);
+        terminal.minimize();
+        const actor = terminal.get_compositor_private();
+        actor.deferAnimations = true;
+        if (!visible) actor.y = 12;
+        f.windows.push(terminal);
+        f.extension.enable();
+
+        const placement = deferPanelPlacement(terminal);
+        await f.pressShortcut();
+        f.showWindow(terminal);
+        f.mapWindow(terminal);
+        f.focus(terminal);
+        f.flush(200);
+        assert.equal(terminal.minimized, false);
+        const { minimizeCalls } = terminal;
+        assert.deepEqual([f.panel.visible, f.tracked.affectsStruts], [false, !visible && reserved]);
+        assert.equal(paintPanelFrame(f, terminal).visibleTop, null);
+        assert.equal(terminal.get_frame_rect().y, reserved ? 24 : 12);
+        placement.restore();
+
+        const recover = interrupt(f, terminal);
+        if (recover) {
+            assert.equal(terminal.minimized, true);
+            assert.equal(terminal.minimizeCalls, minimizeCalls + 1);
+            assert.equal(actor.opacity, 255);
+        } else {
+            assert.equal(terminal.minimizeCalls, minimizeCalls);
+        }
+        assert.deepEqual([f.panel.visible, f.tracked.affectsStruts], [visible, reserved]);
+        assert.equal(terminal.get_work_area_for_monitor(0).y, reserved ? 24 : 12);
+        const { showAnimations } = actor;
+        recover?.();
+        terminal.emit("size-changed");
+        terminal.emit("shown");
+        actor.emit("notify::mapped");
+        f.flush(0);
+        f.flush(200);
+        assert.deepEqual([f.panel.visible, f.tracked.affectsStruts, f.foreign.affectsStruts], [visible, reserved, true]);
+        assert.equal(actor.showAnimations, showAnimations);
+        if (!recover) return;
+
+        assert.equal(terminal.minimized, true);
+        assert.equal(terminal.minimizeCalls, minimizeCalls + 1);
+        assert.equal(paintPanelFrame(f, terminal).visibleTop, null);
+        preparePanelFrame(terminal);
+        await f.pressShortcut();
+        f.revealWindow(terminal);
+        assertEntranceFrame(f, terminal, !visible && reserved ? 24 : 12, !visible && reserved);
+        assert.deepEqual(f.app.get_windows(), [terminal]);
+        assert.equal(terminal.get_compositor_private(), actor);
+        assert.equal(terminal.minimizeCalls, minimizeCalls + 1);
+    });
+}
+
+async function beginRecallPlacement(f, opacity = 255) {
+    f.foreign.top = 12;
+    f.host.layoutManager._updateRegions();
+    const terminal = f.createWindow("quake-terminal");
+    terminal.maximize(3);
+    terminal.minimize();
+    const actor = terminal.get_compositor_private();
+    actor.opacity = opacity;
+    actor.deferAnimations = true;
+    f.windows.push(terminal);
+    f.extension.enable();
+    const placement = deferPanelPlacement(terminal);
+    await f.pressShortcut();
+    f.revealWindow(terminal);
+    placement.restore();
+    assert.deepEqual(paintPanelFrame(f, terminal), {
+        panel: [false, false], areaTop: 12, frameTop: 24, visibleTop: null,
+    });
+    assert.deepEqual([terminal.minimized, actor.mapped, actor.opacity], [false, true, 0]);
+    return { terminal, actor };
+}
+
+function unmapRecallActor(actor) {
+    actor.mapped = false;
+    actor.emit("notify::mapped");
+}
+
+for (const animateClose of [false, true]) {
+    test(`recall stays transparent when closed directly during placement: ${animateClose ? "delayed" : "immediate"} destruction`, async t => {
+        const f = await panelFrameFixture(t);
+        const { terminal, actor } = await beginRecallPlacement(f, 180);
+        const { minimizeCalls } = terminal;
+        assert.equal(terminal.has_focus(), true);
+        const closingFrames = [];
+        terminal.connect("unmanaging", () => {
+            assert.equal(terminal.get_compositor_private(), actor);
+            closingFrames.push([actor.mapped, actor.destroyed, actor.opacity]);
+        });
+
+        terminal.close(animateClose);
+        assert.equal(terminal.get_compositor_private(), null);
+        assert.deepEqual([actor.mapped, actor.destroyed], [animateClose, !animateClose]);
+        assert.deepEqual(closingFrames, [[true, false, 0]]);
+        assert.deepEqual([f.panel.visible, f.tracked.affectsStruts, f.foreign.affectsStruts, f.foreign.top], [true, true, true, 12]);
+        assert.equal(terminal.get_work_area_for_monitor(0).y, 24);
+
+        terminal.emit("position-changed");
+        terminal.emit("size-changed");
+        f.host.shell.display.emit("workareas-changed");
+        f.flush(0, 500);
+        if (animateClose) {
+            assert.equal(actor.opacity, 0);
+            actor.advanceAnimation(0.5);
+            assert.deepEqual([actor.mapped, actor.destroyed, actor.opacity], [true, false, 0]);
+            actor.advanceAnimation(1);
+        }
+        assert.deepEqual([actor.mapped, actor.destroyed, actor.opacity], [false, true, 0]);
+        assert.equal(actor.closeCompletions, Number(animateClose));
+        assert.deepEqual([terminal.minimizeCalls, actor.showAnimations], [minimizeCalls, 0]);
+    });
+}
+
+for (const [name, delayedUnmap, shellWritesOpacity] of [
+    ["synchronous unmap", false, false],
+    ["delayed unmap", true, false],
+    ["delayed unmap with Shell opacity reset", true, true],
+]) {
+    test(`recall rollback after focus loss: ${name}`, async t => {
+        const f = await panelFrameFixture(t);
+        const { terminal, actor } = await beginRecallPlacement(f);
+        terminal.deferMinimizeUnmap = delayedUnmap;
+        const { minimizeCalls } = terminal;
+        assert.equal(f.settings.get_boolean("auto-hide-window"), false);
+        f.focus(f.createWindow("other window"));
+        assert.equal(actor.mapped, delayedUnmap);
+        const afterInterrupt = actor.opacity;
+        if (shellWritesOpacity) actor.opacity = 255;
+        const expectedOpacity = delayedUnmap ? 0 : 255;
+        assert.deepEqual([afterInterrupt, actor.opacity], [expectedOpacity, expectedOpacity]);
+        assert.deepEqual([f.panel.visible, f.tracked.affectsStruts, f.foreign.affectsStruts, f.foreign.top], [true, true, true, 12]);
+
+        emitPlacementNotifications(terminal);
+        f.focus(terminal);
+        emitPlacementNotifications(terminal);
+        assert.deepEqual([terminal.minimized, terminal.minimizeCalls, actor.opacity, actor.showAnimations], [true, minimizeCalls + 1, expectedOpacity, 0]);
+
+        if (delayedUnmap) unmapRecallActor(actor);
+        assert.equal(actor.opacity, 255);
+        f.focus(null);
+        preparePanelFrame(terminal);
+        await f.pressShortcut();
+        f.revealWindow(terminal);
+        assertEntranceFrame(f, terminal, 12);
+        assert.deepEqual(f.app.get_windows(), [terminal]);
+        assert.equal(terminal.get_compositor_private(), actor);
+        assert.equal(terminal.minimizeCalls, minimizeCalls + 1);
+    });
+}
+
+for (const [name, interrupt] of [
+    ["opening Overview", f => {
+        f.host.overview.visible = true;
+        f.host.overview.emit("showing");
+        return () => {
+            f.host.overview.visible = false;
+            f.host.overview.emit("hidden");
+        };
+    }],
+    ["setting change", f => {
+        f.settings.set(setting, false);
+        return () => f.settings.set(setting, true);
+    }],
+    ["extension disable", f => {
+        f.extension.disable();
+        return () => f.extension.enable();
+    }],
+    ["external minimization", (_f, terminal) => {
+        terminal.minimize();
+        return () => {};
+    }],
+]) {
+    for (const delayedUnmap of [false, true]) {
+        test(`recall rollback after ${name}: ${delayedUnmap ? "delayed" : "synchronous"} unmap`, async t => {
+            const f = await panelFrameFixture(t);
+            const { terminal, actor } = await beginRecallPlacement(f, 180);
+            terminal.deferMinimizeUnmap = delayedUnmap;
+            const { minimizeCalls } = terminal;
+            const recover = interrupt(f, terminal);
+            const assertInterrupted = opacity => {
+                assert.deepEqual([terminal.minimized, terminal.minimizeCalls, actor.opacity, actor.showAnimations], [true, minimizeCalls + 1, opacity, 0]);
+                assert.deepEqual([f.panel.visible, f.tracked.affectsStruts, f.foreign.affectsStruts, f.foreign.top], [true, true, true, 12]);
+                assert.equal(terminal.get_compositor_private(), actor);
+            };
+            assert.equal(actor.mapped, delayedUnmap);
+            assertInterrupted(delayedUnmap ? 0 : 180);
+            emitPlacementNotifications(terminal);
+            recover();
+            emitPlacementNotifications(terminal);
+            assertInterrupted(delayedUnmap ? 0 : 180);
+            if (delayedUnmap) {
+                actor.opacity = 255;
+                assertInterrupted(0);
+                unmapRecallActor(actor);
+            }
+            assertInterrupted(180);
+            actor.opacity = 200;
+            actor.emit("notify::mapped");
+            assert.equal(actor.opacity, 200, "an old unmap notification must not restore again");
+        });
+    }
+}
+
+test("recall rollback restores opacity immediately if the actor already unmapped", async t => {
+    const f = await panelFrameFixture(t);
+    const { terminal, actor } = await beginRecallPlacement(f, 180);
+    terminal.deferMinimizeUnmap = true;
+    const { minimizeCalls } = terminal;
+    unmapRecallActor(actor);
+    assert.deepEqual([terminal.minimized, terminal.minimizeCalls, actor.opacity], [true, minimizeCalls + 1, 180]);
+    emitPlacementNotifications(terminal);
+    assert.equal(actor.showAnimations, 0);
+});
+
+for (const end of ["window closes", "actor is destroyed"]) {
+    test(`recall rollback drops its pending opacity when the ${end}`, async t => {
+        const f = await panelFrameFixture(t);
+        const { terminal, actor } = await beginRecallPlacement(f, 180);
+        terminal.deferMinimizeUnmap = true;
+        const { minimizeCalls } = terminal;
+        f.focus(f.createWindow("other window"));
+        assert.deepEqual([actor.mapped, actor.opacity], [true, 0]);
+        if (end === "window closes") terminal.close(true);
+        else actor.destroy();
+        unmapRecallActor(actor);
+        assert.deepEqual([actor.opacity, actor.showAnimations, terminal.minimizeCalls], [0, 0, minimizeCalls + 1]);
+        assert.equal(actor.listenerCount("notify::opacity"), 0);
+    });
+}
+
+for (const panelMode of [true, false]) {
+    test(`recall rollback hands off to the next shortcut before unmap with panel mode ${panelMode ? "on" : "off"}`, async t => {
+        const f = await panelFrameFixture(t);
+        const { terminal, actor } = await beginRecallPlacement(f, 180);
+        terminal.deferMinimizeUnmap = true;
+        const { minimizeCalls } = terminal;
+        f.focus(f.createWindow("other window"));
+        assert.deepEqual([terminal.minimized, actor.mapped, actor.opacity], [true, true, 0]);
+        f.settings.set(setting, panelMode);
+        await f.pressShortcut();
+        unmapRecallActor(actor);
+        if (panelMode) assert.equal(actor.opacity, 0);
+        f.revealWindow(terminal);
+        if (panelMode) assertEntranceFrame(f, terminal, 12);
+        actor.advanceAnimation(1);
+        assert.deepEqual([actor.opacity, actor.showAnimations, terminal.minimizeCalls], [255, 1, minimizeCalls + 1]);
+        assert.deepEqual(f.app.get_windows(), [terminal]);
+        assert.equal(terminal.get_compositor_private(), actor);
+    });
+}
+
+test("recall rollback releases opacity if Shell redisplays the same still-mapped window", async t => {
+    const f = await panelFrameFixture(t);
+    const { terminal, actor } = await beginRecallPlacement(f, 180);
+    terminal.deferMinimizeUnmap = true;
+    f.focus(f.createWindow("other window"));
+    assert.deepEqual([terminal.minimized, actor.mapped, actor.opacity], [true, true, 0]);
+    terminal.emit("shown");
+    assert.equal(actor.opacity, 0);
+    f.revealWindow(terminal);
+    assert.deepEqual([terminal.minimized, actor.mapped, actor.opacity, actor.showAnimations], [false, true, 180, 0]);
+    assert.equal(paintPanelFrame(f, terminal).visibleTop, 12);
+});
+
+for (const operation of ["launch", "recall"]) {
+    for (const [condition, mapped, focused, hideWithoutFocus, hides] of [
+        ["focused", true, true, false, true],
+        ["hide without focus", true, false, true, true],
+        ["wait for focus", true, false, false, false],
+        ["hide while unmapped", false, false, true, true],
+        ["wait for map with hide disabled", false, false, false, false],
+    ]) {
+        test(`${operation} entrance waiting: shortcut with ${condition}`, async t => {
+            const f = await panelFrameFixture(t);
+            const terminal = f.createWindow(operation === "launch" ? "new terminal" : "quake-terminal");
+            terminal.maximize(3);
+            terminal.minimize();
+            const actor = terminal.get_compositor_private();
+            actor.deferAnimations = true;
+            actor.opacity = 180;
+            f.foreign.top = 12;
+            f.settings.set("hide-on-toggle-without-focus", hideWithoutFocus);
+            if (operation === "launch") {
+                f.onLaunch(() => {
+                    f.windows.push(terminal);
+                    f.app.emit("windows-changed");
+                });
+            } else {
+                f.windows.push(terminal);
+            }
+            f.extension.enable();
+
+            await f.pressShortcut();
+            if (operation === "launch") {
+                f.flush(0, 5000);
+                terminal.emit("size-changed");
+            }
+            f.showWindow(terminal);
+            if (mapped) f.mapWindow(terminal);
+            preparePanelFrame(terminal);
+            const placement = operation === "recall" && focused ? deferPanelPlacement(terminal) : null;
+            if (focused) f.focus(terminal);
+            placement?.restore();
+            assert.deepEqual([terminal.hidden, actor.mapped, terminal.has_focus(), actor.opacity], [false, mapped, focused, 0]);
+            const panelDuringWait = [!focused, !focused, true];
+            const waitingFrame = {
+                panel: [!focused, !focused], areaTop: focused ? 12 : 24, frameTop: 24, visibleTop: null,
+            };
+            assert.deepEqual(paintPanelFrame(f, terminal), waitingFrame);
+            assert.equal(f.foreign.affectsStruts, true);
+            const starts = showStarts(terminal);
+            const { minimizeCalls } = terminal;
+
+            await f.pressShortcut();
+            if (!hides) {
+                assert.deepEqual([actor.hideAnimations, actor.opacity, terminal.minimizeCalls], [0, 0, minimizeCalls]);
+                assert.deepEqual(showStarts(terminal), starts);
+                assert.deepEqual(paintPanelFrame(f, terminal), waitingFrame);
+                assert.equal(f.foreign.affectsStruts, true);
+                if (!mapped) f.mapWindow(terminal);
+                f.focus(terminal);
+                assertEntranceFrame(f, terminal, 12);
+                return;
+            }
+
+            if (mapped) {
+                assert.deepEqual([actor.hideAnimations, actor.opacity, terminal.minimizeCalls], [1, 180, minimizeCalls]);
+                assert.equal(actor.lastDuration, f.settings.get_int("animation-time"));
+                emitPlacementNotifications(terminal);
+                f.flush(0, 500);
+                actor.advanceAnimation(0.5);
+                assert.equal(actor.translation_y, -actor.height / 2);
+                assert.equal(terminal.hidden, false);
+                assert.deepEqual([f.panel.visible, f.tracked.affectsStruts, f.foreign.affectsStruts], panelDuringWait);
+                assert.deepEqual(showStarts(terminal), starts);
+                assert.equal(terminal.minimizeCalls, minimizeCalls);
+
+                actor.advanceAnimation(1);
+            } else {
+                assert.equal(terminal.minimizeCalls, minimizeCalls + 1, "minimize before the map notification");
+                assert.deepEqual([terminal.minimized, actor.mapped, actor.opacity], [true, false, 180]);
+                assert.equal(actor.lastDuration, 0);
+                assert.deepEqual(paintPanelFrame(f, terminal), waitingFrame);
+                assert.deepEqual(showStarts(terminal), starts);
+            }
+
+            assert.equal(terminal.hidden, true);
+            assert.deepEqual([f.panel.visible, f.tracked.affectsStruts, f.foreign.affectsStruts], [true, true, true]);
+            emitPlacementNotifications(terminal);
+            terminal.emit("shown");
+            actor.emit("notify::mapped");
+            f.flush(0, 500);
+            assert.equal(terminal.hidden, true);
+            assert.equal(terminal.get_compositor_private(), actor);
+            assert.deepEqual(f.app.get_windows(), [terminal]);
+            assert.deepEqual(paintPanelFrame(f, terminal), {
+                panel: [true, true], areaTop: 24, frameTop: 24, visibleTop: null,
+            });
+            assert.equal(f.foreign.affectsStruts, true);
+            assert.deepEqual(showStarts(terminal), starts);
+            assert.deepEqual([actor.translation_y, actor.scale_y], [0, 1]);
+            if (mapped) assert.equal(actor.hideAnimations, 1);
+            assert.equal(terminal.minimizeCalls, minimizeCalls + 1);
+        });
+    }
+}
+
+test("recall aborts if activation never maps the window", async t => {
+    const f = await panelFrameFixture(t);
+    const terminal = f.createWindow("quake-terminal");
+    terminal.maximize(3);
+    terminal.minimize();
+    const actor = terminal.get_compositor_private();
+    f.windows.push(terminal);
+    f.extension.enable();
+
+    await f.pressShortcut();
+    f.showWindow(terminal);
+    f.focus(terminal);
+    assert.deepEqual([f.panel.visible, f.tracked.affectsStruts], [true, true]);
+    assert.equal(paintPanelFrame(f, terminal).visibleTop, null);
+    assert.equal(terminal.get_frame_rect().y, 24);
+
+    f.flush(0, 500);
+    assert.equal(terminal.hidden, true);
+    assert.deepEqual([f.panel.visible, f.tracked.affectsStruts], [true, true]);
+    assert.equal(actor.opacity, 255);
+    preparePanelFrame(terminal);
+    terminal.emit("size-changed");
+    assert.equal(actor.showAnimations, 0);
+});
+
+test("recall restores its panel changes when requesting the new placement fails", async t => {
+    const f = await panelFrameFixture(t);
+    f.foreign.top = 12;
+    const terminal = f.createWindow("quake-terminal");
+    terminal.maximize(3);
+    terminal.minimize();
+    terminal.deferMinimizeUnmap = true;
+    const actor = terminal.get_compositor_private();
+    actor.deferAnimations = true;
+    f.windows.push(terminal);
+    f.extension.enable();
+
+    const error = new Error("placement request failed");
+    const moveResize = terminal.move_resize_frame.bind(terminal);
+    let panelWhenRequested;
+    terminal.move_resize_frame = () => {
+        panelWhenRequested = [f.panel.visible, f.tracked.affectsStruts];
+        throw error;
+    };
+    await f.pressShortcut();
+    const { minimizeCalls } = terminal;
+    assert.throws(() => f.revealWindow(terminal), cause => cause === error);
+    assert.deepEqual(panelWhenRequested, [false, false]);
+    assert.deepEqual([terminal.minimized, terminal.minimizeCalls, actor.mapped, actor.opacity], [true, minimizeCalls + 1, true, 0]);
+    actor.opacity = 255;
+    assert.equal(actor.opacity, 0);
+    emitPlacementNotifications(terminal);
+    assert.deepEqual(paintPanelFrame(f, terminal), {
+        panel: [true, true], areaTop: 24, frameTop: 24, visibleTop: null,
+    });
+    assert.equal(f.foreign.affectsStruts, true);
+    assert.equal(terminal.minimized, true);
+    assert.equal(actor.showAnimations, 0);
+    unmapRecallActor(actor);
+    assert.equal(actor.opacity, 255);
+
+    terminal.move_resize_frame = moveResize;
+    await f.pressShortcut();
+    f.revealWindow(terminal);
+    assertEntranceFrame(f, terminal, 12);
+    assert.equal(f.app.get_windows()[0], terminal);
+});
 
 test("changing the mode updates the same window and defers hidden-window changes until recall", async t => {
     const f = fixture(48);
@@ -632,7 +2232,9 @@ for (const version of [48, 49]) {
                 }
 
                 const expectedMonitor = !shortcut && version === 49 ? 1 : 0;
-                const maximizedFrame = expectedMonitor === 1 ? secondArea : { x: 0, y: 24, width: 1600, height: 876 };
+                const maximizedFrame = expectedMonitor === 1
+                    ? secondArea
+                    : shortcut ? monitorFrames[0] : { x: 0, y: 24, width: 1600, height: 876 };
                 const savedFrame = expectedMonitor === 1
                     ? { x: 1856, y: 0, width: 768, height: 400 }
                     : { x: 320, y: 24, width: 960, height: 438 };
@@ -772,7 +2374,7 @@ for (const [completion, wasMaximized] of [
             assert.deepEqual(showStarts(terminal), [1, 1]);
             f.flush(0, 500);
             assert.deepEqual(showStarts(terminal), [1, 1]);
-            assertMaximizedOnMonitor(terminal, monitor);
+            assertMaximizedOnMonitor(terminal, monitor, true);
             assert.deepEqual([terminal.minimized, terminal.hidden, actor.mapped], [false, false, true]);
             assert.equal(terminal.has_focus(), true);
             assert.equal(terminal.get_compositor_private(), actor);
@@ -814,7 +2416,7 @@ for (const monitor of [0, 1]) {
         f.focus(f.createWindow("other app"));
         await f.pressShortcut();
 
-        assertMaximizedOnMonitor(terminal, monitor);
+        assertMaximizedOnMonitor(terminal, monitor, true);
         assert.equal(terminal.has_focus(), true);
         assert.equal(terminal.hidden, false);
         assert.equal(terminal.minimizeCalls, 0);
@@ -921,6 +2523,106 @@ for (const [monitor, savedFrame] of [
     });
 }
 
+for (const [notifications, foreignTop] of [
+    [["focus", "showWindow", "mapWindow"], 0],
+    [["focus", "mapWindow", "showWindow"], 0],
+    [["showWindow", "focus", "mapWindow"], 0],
+    [["mapWindow", "focus", "showWindow"], 0],
+    [["showWindow", "mapWindow", "focus"], 0],
+    [["mapWindow", "showWindow", "focus"], 0],
+    [["focus", "showWindow", "mapWindow"], 12],
+]) {
+    test(`Shell redisplay first frame: ${notifications.join(" then ")}, other reservation ${foreignTop}`, async t => {
+        const f = await panelFrameFixture(t);
+        f.foreign.top = foreignTop;
+        f.host.layoutManager._updateRegions();
+        const terminal = f.createWindow("quake-terminal");
+        const actor = terminal.get_compositor_private();
+        terminal.minimize();
+        f.windows.push(terminal);
+        f.extension.enable();
+
+        await f.pressShortcut();
+        assert.equal(terminal.listenerCount("size-changed"), 1);
+        preparePanelFrame(terminal);
+        terminal.unminimize();
+
+        for (const [index, notification] of notifications.entries()) {
+            f[notification](terminal);
+            if (index < notifications.length - 1) {
+                const displayed = !terminal.is_hidden() && actor.mapped;
+                assert.deepEqual(paintPanelFrame(f, terminal), {
+                    panel: [true, true], areaTop: 24, frameTop: 24, visibleTop: displayed ? 24 : null,
+                }, `after ${notification}`);
+                assert.deepEqual([actor.translation_y, actor.scale_y], [0, 1]);
+                assert.equal(terminal.listenerCount("size-changed"), displayed ? 0 : 1);
+            }
+        }
+        assert.deepEqual(paintPanelFrame(f, terminal), {
+            panel: [false, false], areaTop: foreignTop, frameTop: 24, visibleTop: foreignTop,
+        });
+        assert.equal(f.foreign.affectsStruts, true);
+        assert.deepEqual(showStarts(terminal), [0, 0]);
+
+        terminal.emit("size-changed");
+        f.flush(0, 500);
+        assert.deepEqual(paintPanelFrame(f, terminal), {
+            panel: [false, false], areaTop: foreignTop, frameTop: 24, visibleTop: foreignTop,
+        });
+        preparePanelFrame(terminal);
+        assert.deepEqual(paintPanelFrame(f, terminal), {
+            panel: [false, false], areaTop: foreignTop, frameTop: foreignTop, visibleTop: foreignTop,
+        });
+        assert.deepEqual([actor.translation_y, actor.scale_y], [0, 1]);
+        assert.equal(terminal.listenerCount("size-changed"), 0);
+        assert.deepEqual(f.app.get_windows(), [terminal]);
+        assert.equal(terminal.get_compositor_private(), actor);
+        assert.deepEqual(showStarts(terminal), [0, 0]);
+    });
+
+    const interruptions = [undefined, { by: "shortcut" }];
+    if (foreignTop === 0 && notifications[0] === "focus" && notifications[1] === "showWindow") {
+        interruptions.push({ by: "focus loss", progress: 0 });
+    }
+    for (const interruption of interruptions) {
+        const hideTiming = interruption ? `${interruption.by} at ${interruption.progress ?? 0.5}` : "shortcut after completion";
+        test(`Shell redisplay after disabling panel mode during launch: ${notifications.join(" then ")}, other reservation ${foreignTop}, ${hideTiming}`, async t => {
+            const f = await panelFrameFixture(t);
+            f.foreign.top = foreignTop;
+            const terminal = await launchAfterDisablingPanelMode(f, "size", "signal", interruption);
+            const actor = terminal.get_compositor_private();
+            if (!interruption) {
+                await f.pressShortcut();
+                actor.advanceAnimation(1);
+            }
+            assert.equal(actor.hideAnimations, 1);
+            assert.equal(terminal.is_hidden(), true);
+            assert.equal(terminal.minimizeCalls, 1);
+            f.settings.set(setting, true);
+
+            await f.pressShortcut();
+            assert.equal(terminal.listenerCount("size-changed"), 1);
+            assert.deepEqual(showStarts(terminal), [1, 1]);
+            preparePanelFrame(terminal);
+            terminal.unminimize();
+            for (const notification of notifications.slice(0, -1)) {
+                f[notification](terminal);
+                const displayed = !terminal.is_hidden() && actor.mapped;
+                assert.deepEqual(paintPanelFrame(f, terminal), {
+                    panel: [true, true], areaTop: 24, frameTop: 24, visibleTop: displayed ? 24 : null,
+                });
+                assert.equal(terminal.listenerCount("size-changed"), displayed ? 0 : 1);
+            }
+            f[notifications.at(-1)](terminal);
+            assertPlacementAfterPanelRelease(f, terminal, foreignTop);
+            assert.equal(terminal.listenerCount("size-changed"), 0);
+            assert.deepEqual(showStarts(terminal), [1, 1]);
+            assert.deepEqual(f.app.get_windows(), [terminal]);
+            assert.equal(terminal.get_compositor_private(), actor);
+        });
+    }
+}
+
 for (const [version, redisplay, completion, expectedStarts] of [
     [["showWindow", "mapWindow"], "size notification", [0, 0]],
     [["mapWindow", "showWindow"], "timeout", [0, 0]],
@@ -958,19 +2660,31 @@ for (const [version, redisplay, completion, expectedStarts] of [
 
         if (redisplay.length) terminal.unminimize();
         for (const step of redisplay) f[step](terminal);
-        if (redisplay.length === 2) f.focus(terminal);
+        const shellRedisplayed = redisplay.length === 2;
         assert.equal(terminal.hidden, !redisplay.includes("showWindow"));
         assert.equal(actor.mapped, redisplay.includes("mapWindow"));
         assert.deepEqual(recallStarts(), [0, 0]);
         const waitListeners = terminal.listenerCount("size-changed");
+        assert.equal(waitListeners, shellRedisplayed ? 0 : 1);
+
+        if (shellRedisplayed) {
+            assert.equal(terminal.has_focus(), false);
+            preparePanelFrame(terminal);
+            assert.deepEqual(paintPanelFrame(f, terminal), {
+                panel: [true, true], areaTop: 24, frameTop: 24, visibleTop: 24,
+            });
+            f.focus(terminal);
+            assert.deepEqual(paintPanelFrame(f, terminal), {
+                panel: [false, false], areaTop: 0, frameTop: 24, visibleTop: 0,
+            });
+            assert.deepEqual(recallStarts(), [0, 0]);
+        }
 
         if (completion === "size notification") terminal.emit("size-changed");
         else f.flush(0, 500);
         assert.deepEqual(recallStarts(), expectedStarts, `after ${completion}`);
-        assert.equal(waitListeners, redisplay.length === 2 ? 0 : 1);
         f.flush(0, 500);
         assert.deepEqual(recallStarts(), expectedStarts, "after the timeout");
-        assert.equal(terminal.listenerCount("size-changed"), 0);
         assert.equal(terminal.hidden, false);
         assert.deepEqual(f.app.get_windows(), [terminal]);
         assert.equal(terminal.get_compositor_private(), actor);
@@ -979,9 +2693,22 @@ for (const [version, redisplay, completion, expectedStarts] of [
         assert.deepEqual(windowShape(terminal), {
             axes: [true, true],
             fullscreen: false,
-            frame: { x: 0, y: 24, width: 1600, height: 876 },
+            frame: shellRedisplayed ? { x: 0, y: 24, width: 1600, height: 876 } : monitorFrames[0],
         });
         assert.equal(f.launches, version === 45 ? 1 : 0);
+
+        if (shellRedisplayed) {
+            assert.deepEqual(paintPanelFrame(f, terminal), {
+                panel: [false, false], areaTop: 0, frameTop: 24, visibleTop: 0,
+            });
+            preparePanelFrame(terminal);
+            assert.deepEqual(paintPanelFrame(f, terminal), {
+                panel: [false, false], areaTop: 0, frameTop: 0, visibleTop: 0,
+            });
+            assert.deepEqual([actor.translation_y, actor.scale_y], [0, 1]);
+            assert.deepEqual(recallStarts(), [0, 0]);
+        }
+        assert.equal(terminal.listenerCount("size-changed"), 0);
     });
 }
 
@@ -1601,7 +3328,7 @@ for (const [arrival, monitor] of [
             if (arrival === "stage-view timeout") f.flush(0, 500);
             else terminal.emit("size-changed");
             assert.deepEqual(showStarts(terminal), [1, 1]);
-            assertMaximizedOnMonitor(terminal, monitor);
+            assertMaximizedOnMonitor(terminal, monitor, true);
             f.flush(0, 500);
             terminal.emit("size-changed");
             f.flush(200);
@@ -2023,15 +3750,27 @@ test("restoring the reservation does not override the Shell's fullscreen panel v
     const { PanelAutohide } = await import("../src/panel-autohide.js");
     const terminal = f.createWindow("quake-terminal");
     terminal.maximize(3);
+    terminal.minimize();
+    terminal.unminimize();
     f.focus(terminal);
     const panelAutohide = new PanelAutohide();
     panelAutohide.setEnabled(true);
     panelAutohide.watch(terminal);
 
     try {
+        f.showWindow(terminal);
+        assert.deepEqual([f.panel.visible, f.tracked.affectsStruts], [true, true]);
+        f.mapWindow(terminal);
         f.flush(200);
         assert.deepEqual([f.panel.visible, f.tracked.affectsStruts], [false, false]);
         assert.equal(terminal.get_work_area_for_monitor(0).y, 0);
+
+        const actor = terminal.get_compositor_private();
+        actor.mapped = false;
+        actor.emit("notify::mapped");
+        assert.deepEqual([f.panel.visible, f.tracked.affectsStruts], [true, true]);
+        f.mapWindow(terminal);
+        assert.deepEqual([f.panel.visible, f.tracked.affectsStruts], [false, false]);
 
         f.primaryMonitor.inFullscreen = true;
         terminal.make_fullscreen();
