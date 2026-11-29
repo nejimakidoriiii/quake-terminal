@@ -22,7 +22,7 @@ const ABOUT_TERMINAL_APPLICATION_HELP_DIALOG = `
   <span font_desc='10'> - Should not be hidden.</span>
   <span font_desc='10'> - Must have <i>terminal</i> specified in its categories metadata.</span>
 
-  <small>This process ensures accurate and relevant results. For help and more information, refer to <a href="https://github.com/diegodario88/quake-terminal">Quake Terminal</a>.</small>
+  <small>For help, see the <a href="https://github.com/nejimakidoriiii/quake-terminal">Quake Terminal fork</a>.</small>
 </markup>
 `;
 

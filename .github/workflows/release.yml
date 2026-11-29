@@ -3,7 +3,7 @@ name: Release
 on:
   push:
     branches:
-      - main
+      - personal
 
 permissions:
   contents: write
@@ -51,7 +51,7 @@ jobs:
           python -m venv venv
           . venv/bin/activate
           pip install -U pip "shexli @ git+https://github.com/GNOME/extensions-web.git@d959a9707bb41414e6a7a552be1b05db233a8382#subdirectory=shexli"
-          shexli "${{ github.workspace }}/quake-terminal@diegodario88.github.io.shell-extension.zip"
+          shexli "${{ github.workspace }}/quake-terminal@nejimakidoriiii.github.io.shell-extension.zip"
 
       - name: Release
         env:

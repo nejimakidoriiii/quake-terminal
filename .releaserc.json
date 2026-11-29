@@ -1,6 +1,6 @@
 {
-  "branches": ["main"],
-  "tagFormat": "v${version}",
+  "branches": ["personal"],
+  "tagFormat": "personal-v${version}",
   "plugins": [
     "@semantic-release/commit-analyzer",
     "@semantic-release/release-notes-generator",
@@ -26,7 +26,7 @@
           "src/metadata.json",
           "CHANGELOG.md"
         ],
-        "message": "chore(release): v${nextRelease.version} [skip ci]\n\n${nextRelease.notes}"
+        "message": "chore(release): ${nextRelease.gitTag} [skip ci]\n\n${nextRelease.notes}"
       }
     ],
     "@semantic-release/github"

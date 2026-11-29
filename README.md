@@ -1,5 +1,10 @@
 # GNOME Shell Extension - Quake Terminal
 
+> [!NOTE]
+> I forked [diegodario88/quake-terminal](https://github.com/diegodario88/quake-terminal) for my own use.
+> I wanted to keep my terminal background transparent even when the terminal fills the screen.
+> I added **Maximize Terminal and Hide Top Panel** to do this without using GNOME's fullscreen mode.
+
 ![License: GPL v3](https://img.shields.io/badge/License-GPL%20v3-blue.svg)
 
 <p align="center">
@@ -37,27 +42,15 @@ Key features include:
 
 ## Installation
 
-### Via GNOME Extensions Website
-
-You can easily install the extension from the GNOME Extensions website:
-
-[![Get it on GNOME Extensions](assets/get_it_on_gnome_extensions.png)](https://extensions.gnome.org/extension/6307/quake-terminal)
-
-### Manual Installation
-
-If you prefer manual installation, follow these steps:
-
-1. Clone this repository to your system:
+### Install this fork
 
 ```bash
-git clone https://github.com/diegodario88/quake-terminal.git
-```
-
-2. Run the provided installation script:
-
-```bash
+git clone https://github.com/nejimakidoriiii/quake-terminal.git
+cd quake-terminal
 make install
 ```
+
+The [GNOME Extensions listing](https://extensions.gnome.org/extension/6307/quake-terminal) installs the original extension, not this fork.
 
 ## Contributing
 
@@ -84,7 +77,7 @@ dbus-run-session -- gnome-shell --nested --wayland
 
 ### Release Process
 
-This project uses [semantic-release](https://semantic-release.gitbook.io/) for automated versioning and releases. The release process is triggered automatically when commits are pushed to the `main` branch.
+GitHub Actions is disabled for this fork. The release workflow uses [semantic-release](https://semantic-release.gitbook.io/) when enabled.
 
 #### Commit Message Format
 
@@ -108,7 +101,7 @@ docs: update installation instructions
 
 #### What Happens on Release
 
-When you push to `main` with proper conventional commit messages:
+When the release workflow runs and finds a change that needs a release:
 
 1. **Version Calculation**: semantic-release analyzes commit messages and determines the next version
 2. **Version Updates**: Updates both `package.json` and `src/metadata.json` with the new version
@@ -144,7 +137,7 @@ GNOME Shell Extensions documentation and tutorial: https://gjs.guide/extensions/
 
 ## Like this Extension?
 
-If you want to help me with this, consider buying me a coffee. :)
+You can support Diego Dario, the author of the original extension, on Ko-fi.
 
 [![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/Y8Y8Q12UV)
 
